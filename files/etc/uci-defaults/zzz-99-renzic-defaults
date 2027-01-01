@@ -40,6 +40,14 @@ uci set luci.main.mediaurlbase='/luci-static/design'
 uci -q delete luci.main.autoupgrade_fm || true
 # Refresh JS mtime on each upgrade so browsers automatically bust cached view JS
 touch /www/luci-static/resources/view/system/renzic-upgrade.js 2>/dev/null || true
+# Move Quick Actions & Software right above Logout in sidebar
+if [ -f /usr/share/luci/menu.d/luci-app-quickactions.json ]; then
+	sed -i 's/"order":[[:space:]]*[0-9][0-9]*/"order": 90/' /usr/share/luci/menu.d/luci-app-quickactions.json
+fi
+if [ -f /usr/share/luci/menu.d/luci-app-package-manager.json ]; then
+	sed -i 's/"order":[[:space:]]*[0-9][0-9]*/"order": 91/' /usr/share/luci/menu.d/luci-app-package-manager.json
+fi
+rm -f /tmp/luci-indexcache* 2>/dev/null || true
 CUR_DIAG="$(uci -q get luci.diag.ping)"
 if [ -z "$CUR_DIAG" ] || [ "$CUR_DIAG" = "openwrt.ai" ]; then
 	uci set luci.diag.dns='www.baidu.com'
