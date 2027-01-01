@@ -131,7 +131,7 @@ return view.extend({
 		const container = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, 'OpenWrt · Renzic Edition 固件在线更新'),
 			E('div', { 'class': 'cbi-map-descr' },
-				'直接从你的 GitHub Releases 拉取专属 WR30U 固件，刷入前自动执行 SHA256 哈希核验与 sysupgrade -T 机型兼容性预检。也可随时在 SSH 运行 renzic-upgrade check / renzic-upgrade run。'),
+				'直接从RenzicStone的 GitHub Releases 拉取专属 WR30U 固件，刷入前自动执行 SHA256 哈希核验与 sysupgrade -T 机型兼容性预检。也可随时在 SSH 运行 renzic-upgrade check / renzic-upgrade run。'),
 
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, '当前固件信息'),
