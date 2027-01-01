@@ -155,6 +155,11 @@ jobs:
         working-directory: /tmp/ib
         run: |
           set -euo pipefail
+          # Fix upstream Kwrt ImageBuilder local file:// feed paths to public https://dl.openwrt.ai
+          sed -i -E 's|file:///?.*/dl\.openwrt\.ai|https://dl.openwrt.ai|g' repositories.conf
+          echo "=== repositories.conf ==="
+          cat repositories.conf
+
           PKGS="$(grep -Ev '^\s*(#|$)' "${GITHUB_WORKSPACE}/packages.txt" | tr '\n' ' ')"
           echo "Selected PACKAGES: ${PKGS}"
 
@@ -175,6 +180,19 @@ jobs:
             echo "ERROR: sysupgrade.bin not found!" >&2
             exit 1
           fi
+
+          # Mandatory manifest check: abort before Release if any key custom package is missing!
+          if [ -z "${MANIFEST_SRC}" ] || [ ! -f "${MANIFEST_SRC}" ]; then
+            echo "ERROR: packages.manifest not found!" >&2
+            exit 1
+          fi
+          for req in uhttpd luci-theme-design kmod-nft-fullcone kmod-nft-offload adguardhome lucky easytier bandix sing-box-extended tailscale wireguard-tools btop luci-app-wol luci-app-fwlive; do
+            if ! grep -qE "^${req} " "${MANIFEST_SRC}"; then
+              echo "ERROR: Required package '${req}' missing from built manifest!" >&2
+              exit 1
+            fi
+          done
+          echo "All required packages verified present in manifest!"
 
           SIZE_BYTES="$(stat -c%s "${SYSUPG_SRC}")"
           SIZE_MIB="$(awk -v b="${SIZE_BYTES}" 'BEGIN{printf "%.2f", b/1048576}')"
