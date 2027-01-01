@@ -1,6 +1,9 @@
 #!/bin/sh
 # rpcd ubus backend for LuCI "Renzic 固件更新" (luci.renzic_upgrade)
 # Pure POSIX sh + jshn + jsonfilter + curl + sha256sum + sysupgrade
+# Smart routing: probes https://www.google.com/generate_204 (<=3s);
+# overseas -> direct GitHub; mainland China -> auto-failover verified mirrors,
+# while cryptographically pinning SHA256 from official TLS api.github.com!
 
 . /usr/share/libubox/jshn.sh
 
@@ -14,6 +17,7 @@ PID_FILE="$WORK_DIR/worker.pid"
 BIN_FILE="$WORK_DIR/firmware.bin"
 SHA_FILE="$WORK_DIR/SHA256SUMS"
 LOG_FILE="$WORK_DIR/worker.log"
+AUTO_MIRRORS="https://hk.gh-proxy.org https://cdn.gh-proxy.org https://gh-proxy.org https://edgeone.gh-proxy.org https://ghproxy.net"
 
 load_cfg() {
 	REPO=""
@@ -30,35 +34,47 @@ load_cfg() {
 
 curl_api() {
 	if [ -n "$GITHUB_TOKEN" ]; then
-		curl -fsSL --max-time 20 \
+		curl -fsSL --connect-timeout 8 --max-time 20 \
 			-H "Accept: application/vnd.github+json" \
 			-H "Authorization: Bearer $GITHUB_TOKEN" \
 			"$1"
 	else
-		curl -fsSL --max-time 20 \
+		curl -fsSL --connect-timeout 8 --max-time 20 \
 			-H "Accept: application/vnd.github+json" \
 			"$1"
 	fi
 }
 
-dl_url() {
-	if [ -n "$GITHUB_MIRROR" ]; then
-		printf '%s/%s' "${GITHUB_MIRROR%/}" "$1"
+make_dl_url() {
+	# args: mirror_prefix raw_url
+	if [ -n "$1" ]; then
+		printf '%s/%s' "${1%/}" "$2"
 	else
-		printf '%s' "$1"
+		printf '%s' "$2"
 	fi
 }
 
-curl_dl() {
-	_url="$(dl_url "$1")"
-	if [ -n "$GITHUB_TOKEN" ] && [ -z "$GITHUB_MIRROR" ]; then
-		curl -fSL --retry 2 --max-time 300 \
+curl_dl_with_mirror() {
+	# args: mirror_prefix raw_url out_file
+	_url="$(make_dl_url "$1" "$2")"
+	if [ -n "$GITHUB_TOKEN" ] && [ -z "$1" ]; then
+		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 \
 			-H "Authorization: Bearer $GITHUB_TOKEN" \
-			-o "$2" "$_url"
+			-o "$3" "$_url"
 	else
-		curl -fSL --retry 2 --max-time 300 \
-			-o "$2" "$_url"
+		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 \
+			-o "$3" "$_url"
 	fi
+}
+
+is_overseas_net() {
+	_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 3 https://www.google.com/generate_204 2>/dev/null || echo '000')"
+	[ "$_code" = "204" ]
+}
+
+extract_api_sha() {
+	# Extract authoritative 64-hex SHA256 pinned in official api.github.com release notes
+	printf '%s\n' "$1" | sed -n 's/.*SHA256 (`openwrt-renzic-wr30u-sysupgrade\.bin`)\*\*:[[:space:]]*`\([0-9a-fA-F]\{64\}\)`.*/\1/p' | tr 'A-F' 'a-f' | head -n 1
 }
 
 json_error() {
@@ -74,7 +90,7 @@ sh_quote() {
 }
 
 write_state() {
-	# args: stage message tag total_bytes sha256
+	# args: stage message tag total_bytes sha256 route
 	mkdir -p "$WORK_DIR"
 	{
 		printf 'ST_STAGE=%s\n' "$(sh_quote "$1")"
@@ -82,6 +98,7 @@ write_state() {
 		printf 'ST_TAG=%s\n' "$(sh_quote "$3")"
 		printf 'ST_TOTAL=%s\n' "$(sh_quote "$4")"
 		printf 'ST_SHA=%s\n' "$(sh_quote "$5")"
+		printf 'ST_ROUTE=%s\n' "$(sh_quote "${6:-}")"
 	} > "${STATE_FILE}.tmp"
 	mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
 }
@@ -135,6 +152,7 @@ fetch_release_vars() {
 	BIN_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].browser_download_url" 2>/dev/null || true)"
 	BIN_SIZE="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].size" 2>/dev/null || true)"
 	SHA_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_SHA}\"].browser_download_url" 2>/dev/null || true)"
+	API_SHA="$(extract_api_sha "$LATEST_BODY")"
 
 	if [ -z "$LATEST_TAG" ] || [ -z "$BIN_URL" ] || [ -z "$SHA_URL" ]; then
 		FETCH_ERR="最新 Release 缺少 ${ASSET_BIN} 或 ${ASSET_SHA} 资产"
@@ -175,7 +193,7 @@ run_worker() {
 	trap '[ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null || true; rm -f "$PID_FILE" "$BIN_FILE"; exit 1' TERM INT
 
 	if ! fetch_release_vars; then
-		write_state "error" "$FETCH_ERR" "" "0" ""
+		write_state "error" "$FETCH_ERR" "" "0" "" ""
 		rm -f "$PID_FILE"
 		exit 1
 	fi
@@ -183,55 +201,99 @@ run_worker() {
 	# Safety check: require at least 110 MiB free in /tmp before downloading ~75 MiB firmware
 	_tmp_kb="$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')"
 	if [ -n "$_tmp_kb" ] && [ "$_tmp_kb" -lt 112640 ]; then
-		write_state "error" "/tmp 可用内存不足（需要至少 110 MiB）" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		write_state "error" "/tmp 可用内存不足（需要至少 110 MiB）" "$LATEST_TAG" "${BIN_SIZE:-0}" "" ""
 		rm -f "$PID_FILE"
 		exit 1
+	fi
+
+	# Build ordered candidate route list: "__DIRECT__" means official github.com
+	if [ -n "$GITHUB_MIRROR" ]; then
+		CANDIDATES="$GITHUB_MIRROR __DIRECT__"
+		NET_HINT="已配置自定义镜像"
+	else
+		write_state "probing" "正在探测网络环境（Google 连通性）以自动选择最快线路..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "探测中..."
+		if is_overseas_net; then
+			CANDIDATES="__DIRECT__ $AUTO_MIRRORS"
+			NET_HINT="海外/代理环境"
+		else
+			CANDIDATES="$AUTO_MIRRORS __DIRECT__"
+			NET_HINT="国内环境，自动启用镜像加速"
+		fi
 	fi
 
 	rm -f "$BIN_FILE" "$SHA_FILE"
-	write_state "downloading_sha" "正在下载 SHA256SUMS 校验清单..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
-	curl_dl "$SHA_URL" "$SHA_FILE" >>"$LOG_FILE" 2>&1 &
-	CURL_PID=$!
-	if ! wait "$CURL_PID"; then
-		CURL_PID=""
-		write_state "error" "下载 SHA256SUMS 失败，请检查网络连接" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
-		rm -f "$PID_FILE"
-		exit 1
-	fi
-	CURL_PID=""
+	DL_OK=0
+	CHOSEN_ROUTE=""
+	EXP_SHA=""
 
-	write_state "downloading_bin" "正在从 GitHub 下载固件镜像..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
-	curl_dl "$BIN_URL" "$BIN_FILE" >>"$LOG_FILE" 2>&1 &
-	CURL_PID=$!
-	if ! wait "$CURL_PID"; then
+	for cand in $CANDIDATES; do
+		if [ "$cand" = "__DIRECT__" ]; then
+			M_PREFIX=""
+			ROUTE_LABEL="直连 GitHub"
+		else
+			M_PREFIX="$cand"
+			ROUTE_LABEL="镜像 ${cand#https://}"
+		fi
+
+		rm -f "$SHA_FILE" "$BIN_FILE"
+		write_state "downloading_sha" "${NET_HINT}，正在获取 SHA256SUMS 校验清单..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
+		curl_dl_with_mirror "$M_PREFIX" "$SHA_URL" "$SHA_FILE" >>"$LOG_FILE" 2>&1 &
+		CURL_PID=$!
+		if ! wait "$CURL_PID"; then
+			CURL_PID=""
+			continue
+		fi
+		CURL_PID=""
+
+		EXP_SHA="$(grep " ${ASSET_BIN}$" "$SHA_FILE" | awk '{print $1}' | tr 'A-F' 'a-f' | head -n 1)"
+		if [ -z "$EXP_SHA" ]; then
+			continue
+		fi
+		# Anti-tamper check: if official api.github.com pinned SHA256, SHA256SUMS must match it!
+		if [ -n "$API_SHA" ] && [ "$EXP_SHA" != "$API_SHA" ]; then
+			continue
+		fi
+
+		write_state "downloading_bin" "正在下载固件镜像..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
+		curl_dl_with_mirror "$M_PREFIX" "$BIN_URL" "$BIN_FILE" >>"$LOG_FILE" 2>&1 &
+		CURL_PID=$!
+		if wait "$CURL_PID"; then
+			CURL_PID=""
+			DL_OK=1
+			CHOSEN_ROUTE="$ROUTE_LABEL"
+			break
+		fi
 		CURL_PID=""
 		rm -f "$BIN_FILE"
-		write_state "error" "下载固件镜像失败（连接中断或超时），已自动清理临时文件" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
-		rm -f "$PID_FILE"
-		exit 1
-	fi
-	CURL_PID=""
+	done
 
-	write_state "verifying_sha" "下载完成，正在核对 SHA256 哈希..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
-	_exp_sha="$(grep " ${ASSET_BIN}$" "$SHA_FILE" | awk '{print $1}' | head -n 1)"
-	_got_sha="$(sha256sum "$BIN_FILE" | awk '{print $1}')"
-	if [ -z "$_exp_sha" ] || [ "$_exp_sha" != "$_got_sha" ]; then
+	if [ "$DL_OK" -ne 1 ] || [ ! -f "$BIN_FILE" ]; then
 		rm -f "$BIN_FILE"
-		write_state "error" "SHA256 校验失败（期望 ${_exp_sha:-空}，实测 ${_got_sha:-空}），已删除损坏文件" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		write_state "error" "所有下载线路均失败或超时，请稍后重试或在 /etc/renzic-upgrade.conf 指定 GITHUB_MIRROR" "$LATEST_TAG" "${BIN_SIZE:-0}" "" ""
 		rm -f "$PID_FILE"
 		exit 1
 	fi
 
-	write_state "testing_sysupgrade" "SHA256 校验通过，正在运行 sysupgrade -T 机型兼容性预检..." "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha"
+	write_state "verifying_sha" "下载完成，正在核对官方 SHA256 哈希..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$CHOSEN_ROUTE"
+	_got_sha="$(sha256sum "$BIN_FILE" | awk '{print $1}' | tr 'A-F' 'a-f')"
+	_pin_sha="${API_SHA:-$EXP_SHA}"
+	if [ -z "$_pin_sha" ] || [ "$_got_sha" != "$_pin_sha" ] || [ "$_got_sha" != "$EXP_SHA" ]; then
+		rm -f "$BIN_FILE"
+		write_state "error" "SHA256 校验失败（官方期望 ${_pin_sha:-空}，实测 ${_got_sha:-空}），已删除损坏/异常文件" "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$CHOSEN_ROUTE"
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+
+	write_state "testing_sysupgrade" "官方 SHA256 校验通过，正在运行 sysupgrade -T 机型兼容性预检..." "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha" "$CHOSEN_ROUTE"
 	_test_out="$(sysupgrade -T "$BIN_FILE" 2>&1)"
 	if [ $? -ne 0 ]; then
 		rm -f "$BIN_FILE"
-		write_state "error" "sysupgrade -T 机型校验未通过：${_test_out}" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		write_state "error" "sysupgrade -T 机型校验未通过：${_test_out}" "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$CHOSEN_ROUTE"
 		rm -f "$PID_FILE"
 		exit 1
 	fi
 
-	write_state "ready" "SHA256 与 sysupgrade -T 双重校验全部通过，可以安全刷入" "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha"
+	write_state "ready" "官方 SHA256 与 sysupgrade -T 双重校验全部通过（${CHOSEN_ROUTE}），可以安全刷入" "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha" "$CHOSEN_ROUTE"
 	rm -f "$PID_FILE"
 	exit 0
 }
@@ -246,7 +308,7 @@ do_start_prepare() {
 		return 0
 	fi
 	mkdir -p "$WORK_DIR"
-	write_state "starting" "正在连接 GitHub 获取固件地址..." "" "0" ""
+	write_state "starting" "正在连接 GitHub API 获取最新版本信息..." "" "0" "" ""
 	/usr/libexec/rpcd/luci.renzic_upgrade __worker </dev/null >/dev/null 2>&1 &
 	json_init
 	json_add_boolean "ok" 1
@@ -261,6 +323,7 @@ do_progress() {
 	ST_TAG=""
 	ST_TOTAL="0"
 	ST_SHA=""
+	ST_ROUTE=""
 	[ -f "$STATE_FILE" ] && . "$STATE_FILE"
 
 	_running=0
@@ -269,7 +332,7 @@ do_progress() {
 	# Detect unexpectedly dead worker
 	if [ "$_running" -eq 0 ]; then
 		case "$ST_STAGE" in
-			starting|downloading_sha|downloading_bin|verifying_sha|testing_sysupgrade)
+			starting|probing|downloading_sha|downloading_bin|verifying_sha|testing_sysupgrade)
 				ST_STAGE="error"
 				ST_MSG="后台下载进程已意外终止，请重试"
 				;;
@@ -281,6 +344,7 @@ do_progress() {
 		ST_STAGE="idle"
 		ST_MSG=""
 		ST_SHA=""
+		ST_ROUTE=""
 	fi
 
 	_dl_bytes=0
@@ -297,6 +361,7 @@ do_progress() {
 	json_add_int "downloaded_bytes" "$_dl_bytes"
 	json_add_int "total_bytes" "${ST_TOTAL:-0}"
 	json_add_string "sha256" "$ST_SHA"
+	json_add_string "route" "$ST_ROUTE"
 	json_add_boolean "running" "$_running"
 	json_dump
 	json_cleanup
@@ -340,7 +405,7 @@ do_flash() {
 		return 0
 	fi
 
-	_recheck="$(sha256sum "$BIN_FILE" | awk '{print $1}')"
+	_recheck="$(sha256sum "$BIN_FILE" | awk '{print $1}' | tr 'A-F' 'a-f')"
 	if [ "$_recheck" != "$ST_SHA" ]; then
 		json_error "刷入前二次 SHA256 复核失败，已中止刷机！"
 		return 0

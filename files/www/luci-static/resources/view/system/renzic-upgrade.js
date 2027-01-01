@@ -55,6 +55,13 @@ function formatDate(iso) {
 	}
 }
 
+function makeLoadingRow(text, extraStyle) {
+	return E('div', { 'class': 'renzic-loading', 'style': extraStyle || '' }, [
+		E('span', { 'class': 'renzic-spinner' }),
+		E('span', {}, text)
+	]);
+}
+
 return view.extend({
 	pollFn: null,
 	latestInfo: null,
@@ -128,7 +135,15 @@ return view.extend({
 			])
 		]);
 
+		const styleEl = E('style', {},
+			'@keyframes renzic-spin{to{transform:rotate(360deg)}}' +
+			'.renzic-loading{display:inline-flex;align-items:center;gap:8px;margin:0;padding:0;line-height:1.5;}' +
+			'.renzic-spinner{display:inline-block;width:14px;height:14px;flex:0 0 14px;border-radius:50%;' +
+			'border:2px solid rgba(59,130,246,0.28);border-top-color:#3b82f6;animation:renzic-spin 0.8s linear infinite;}'
+		);
+
 		const container = E('div', { 'class': 'cbi-map' }, [
+			styleEl,
 			E('h2', {}, 'OpenWrt · Renzic Edition 固件在线更新'),
 			E('div', { 'class': 'cbi-map-descr' },
 				'直接从RenzicStone的 GitHub Releases 拉取专属 WR30U 固件，刷入前自动执行 SHA256 哈希核验与 sysupgrade -T 机型兼容性预检。也可随时在 SSH 运行 renzic-upgrade check / renzic-upgrade run。'),
@@ -163,7 +178,7 @@ return view.extend({
 		const prepBtn = document.getElementById('renzic-btn-prepare');
 		if (box) {
 			box.innerHTML = '';
-			box.appendChild(E('p', { 'class': 'spinning' }, '正在查询 GitHub Releases 最新版本...'));
+			box.appendChild(makeLoadingRow('正在查询 GitHub Releases 最新版本...'));
 		}
 
 		return callCheck().then(L.bind(function(res) {
@@ -317,14 +332,15 @@ return view.extend({
 		const dl = p.downloaded_bytes || 0;
 		const tot = p.total_bytes || 0;
 		const pct = (tot > 0) ? Math.min(100, Math.round(dl * 100 / tot)) : 0;
+		const routeText = p.route ? (' | 路线：' + p.route) : '';
 
 		box.appendChild(E('div', { 'style': 'padding: 12px 14px; border-radius: 8px; border: 1px solid rgba(59,130,246,0.4); background: rgba(59,130,246,0.08);' }, [
-			E('p', { 'class': 'spinning', 'style': 'margin: 0 0 8px 0;' }, p.message || '正在处理中...'),
+			makeLoadingRow(p.message || '正在处理中...', 'margin-bottom: 8px;'),
 			E('div', { 'style': 'height: 8px; width: 100%; border-radius: 4px; background: rgba(128,128,128,0.25); overflow: hidden;' }, [
 				E('div', { 'style': 'height: 100%; width: ' + pct + '%; background: #3b82f6; transition: width 0.3s ease;' })
 			]),
 			E('div', { 'style': 'margin-top: 6px; font-size: 12px; opacity: 0.85;' },
-				tot > 0 ? ('进度：' + formatMiB(dl) + ' / ' + formatMiB(tot) + '（' + pct + '%）') : '准备中...')
+				(tot > 0 ? ('进度：' + formatMiB(dl) + ' / ' + formatMiB(tot) + '（' + pct + '%）') : '准备中...') + routeText)
 		]));
 	},
 
@@ -357,7 +373,7 @@ return view.extend({
 	handleDoFlash: function(keep) {
 		ui.hideModal();
 		ui.showModal('正在刷入固件并重启…', [
-			E('p', { 'class': 'spinning' }, '正在复核 SHA256 并触发 sysupgrade，请勿关闭电源。路由器重启完成后页面将自动重新连接。')
+			makeLoadingRow('正在复核 SHA256 并触发 sysupgrade，请勿关闭电源。路由器重启完成后页面将自动重新连接。')
 		]);
 
 		return callFlash(keep).then(function(res) {

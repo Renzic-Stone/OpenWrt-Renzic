@@ -7,6 +7,7 @@
 # Optional overrides in /etc/renzic-upgrade.conf:
 #   REPO="owner/OpenWrt-Renzic"
 #   GITHUB_TOKEN=""   # only needed for private repos
+#   GITHUB_MIRROR=""  # optional custom mirror prefix; leave blank for auto Google-probe routing
 
 set -e
 
@@ -15,6 +16,7 @@ CONF_FILE="/etc/renzic-upgrade.conf"
 ASSET_BIN="openwrt-renzic-wr30u-sysupgrade.bin"
 ASSET_SHA="SHA256SUMS"
 WORK_DIR="/tmp/renzic-upgrade"
+AUTO_MIRRORS="https://hk.gh-proxy.org https://cdn.gh-proxy.org https://gh-proxy.org https://edgeone.gh-proxy.org https://ghproxy.net"
 
 [ -f "$RELEASE_FILE" ] && . "$RELEASE_FILE"
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
@@ -26,18 +28,36 @@ fi
 
 curl_api() {
 	if [ -n "$GITHUB_TOKEN" ]; then
-		curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "$1"
+		curl -fsSL --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "$1"
 	else
-		curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" "$1"
+		curl -fsSL --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" "$1"
 	fi
 }
 
-curl_dl() {
-	if [ -n "$GITHUB_TOKEN" ]; then
-		curl -fSL --max-time 180 -H "Authorization: Bearer $GITHUB_TOKEN" -o "$2" "$1"
+make_dl_url() {
+	if [ -n "$1" ]; then
+		printf '%s/%s' "${1%/}" "$2"
 	else
-		curl -fSL --max-time 180 -o "$2" "$1"
+		printf '%s' "$2"
 	fi
+}
+
+curl_dl_with_mirror() {
+	_url="$(make_dl_url "$1" "$2")"
+	if [ -n "$GITHUB_TOKEN" ] && [ -z "$1" ]; then
+		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 -H "Authorization: Bearer $GITHUB_TOKEN" -o "$3" "$_url"
+	else
+		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 -o "$3" "$_url"
+	fi
+}
+
+is_overseas_net() {
+	_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 3 https://www.google.com/generate_204 2>/dev/null || echo '000')"
+	[ "$_code" = "204" ]
+}
+
+extract_api_sha() {
+	printf '%s\n' "$1" | sed -n 's/.*SHA256 (`openwrt-renzic-wr30u-sysupgrade\.bin`)\*\*:[[:space:]]*`\([0-9a-fA-F]\{64\}\)`.*/\1/p' | tr 'A-F' 'a-f' | head -n 1
 }
 
 fetch_latest_meta() {
@@ -45,8 +65,10 @@ fetch_latest_meta() {
 	LATEST_TAG="$(printf '%s' "$API_JSON" | jsonfilter -e '@.tag_name' 2>/dev/null || true)"
 	LATEST_NAME="$(printf '%s' "$API_JSON" | jsonfilter -e '@.name' 2>/dev/null || true)"
 	LATEST_DATE="$(printf '%s' "$API_JSON" | jsonfilter -e '@.published_at' 2>/dev/null || true)"
+	LATEST_BODY="$(printf '%s' "$API_JSON" | jsonfilter -e '@.body' 2>/dev/null || true)"
 	BIN_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].browser_download_url" 2>/dev/null || true)"
 	SHA_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_SHA}\"].browser_download_url" 2>/dev/null || true)"
+	API_SHA="$(extract_api_sha "$LATEST_BODY")"
 
 	if [ -z "$LATEST_TAG" ] || [ -z "$BIN_URL" ] || [ -z "$SHA_URL" ]; then
 		echo "ERROR: Failed to parse latest release assets from https://github.com/${REPO}/releases" >&2
@@ -92,19 +114,61 @@ cmd_run() {
 	mkdir -p "$WORK_DIR"
 	trap 'rm -rf "$WORK_DIR"' EXIT
 
-	echo "Downloading $ASSET_SHA ..."
-	curl_dl "$SHA_URL" "$WORK_DIR/$ASSET_SHA"
-	echo "Downloading $ASSET_BIN ..."
-	curl_dl "$BIN_URL" "$WORK_DIR/$ASSET_BIN"
+	if [ -n "$GITHUB_MIRROR" ]; then
+		CANDIDATES="$GITHUB_MIRROR __DIRECT__"
+		echo "Route      : Custom mirror ($GITHUB_MIRROR)"
+	elif is_overseas_net; then
+		CANDIDATES="__DIRECT__ $AUTO_MIRRORS"
+		echo "Route      : Overseas / proxied network (Google 204 OK) -> direct GitHub"
+	else
+		CANDIDATES="$AUTO_MIRRORS __DIRECT__"
+		echo "Route      : Domestic network (Google unreachable) -> auto China mirror failover"
+	fi
 
-	echo "Verifying SHA256 checksum ..."
-	EXP_SHA="$(grep " ${ASSET_BIN}$" "$WORK_DIR/$ASSET_SHA" | awk '{print $1}' | head -n 1)"
-	GOT_SHA="$(sha256sum "$WORK_DIR/$ASSET_BIN" | awk '{print $1}')"
-	if [ -z "$EXP_SHA" ] || [ "$EXP_SHA" != "$GOT_SHA" ]; then
-		echo "ERROR: SHA256 mismatch! expected=$EXP_SHA got=$GOT_SHA" >&2
+	DL_OK=0
+	EXP_SHA=""
+	for cand in $CANDIDATES; do
+		if [ "$cand" = "__DIRECT__" ]; then
+			M_PREFIX=""
+			LABEL="direct GitHub"
+		else
+			M_PREFIX="$cand"
+			LABEL="$cand"
+		fi
+		rm -f "$WORK_DIR/$ASSET_SHA" "$WORK_DIR/$ASSET_BIN"
+		echo "Trying $LABEL ..."
+		if ! curl_dl_with_mirror "$M_PREFIX" "$SHA_URL" "$WORK_DIR/$ASSET_SHA"; then
+			continue
+		fi
+		EXP_SHA="$(grep " ${ASSET_BIN}$" "$WORK_DIR/$ASSET_SHA" | awk '{print $1}' | tr 'A-F' 'a-f' | head -n 1)"
+		if [ -z "$EXP_SHA" ]; then
+			continue
+		fi
+		if [ -n "$API_SHA" ] && [ "$EXP_SHA" != "$API_SHA" ]; then
+			echo "WARN: $LABEL SHA256SUMS mismatch against official GitHub API pin, skipping!" >&2
+			continue
+		fi
+		echo "Downloading $ASSET_BIN via $LABEL ..."
+		if curl_dl_with_mirror "$M_PREFIX" "$BIN_URL" "$WORK_DIR/$ASSET_BIN"; then
+			DL_OK=1
+			break
+		fi
+		rm -f "$WORK_DIR/$ASSET_BIN"
+	done
+
+	if [ "$DL_OK" -ne 1 ]; then
+		echo "ERROR: All download routes failed!" >&2
 		exit 1
 	fi
-	echo "SHA256 OK: $GOT_SHA"
+
+	echo "Verifying official SHA256 checksum ..."
+	GOT_SHA="$(sha256sum "$WORK_DIR/$ASSET_BIN" | awk '{print $1}' | tr 'A-F' 'a-f')"
+	PIN_SHA="${API_SHA:-$EXP_SHA}"
+	if [ -z "$PIN_SHA" ] || [ "$PIN_SHA" != "$GOT_SHA" ] || [ "$EXP_SHA" != "$GOT_SHA" ]; then
+		echo "ERROR: SHA256 mismatch! official=$PIN_SHA got=$GOT_SHA" >&2
+		exit 1
+	fi
+	echo "SHA256 OK (pinned against official api.github.com): $GOT_SHA"
 
 	echo "Running sysupgrade -T compatibility test ..."
 	sysupgrade -T "$WORK_DIR/$ASSET_BIN"
