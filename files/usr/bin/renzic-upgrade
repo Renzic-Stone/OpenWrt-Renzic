@@ -4,10 +4,10 @@
 #   renzic-upgrade check
 #   renzic-upgrade run [--yes] [--clean]
 #
-# Optional overrides in /etc/renzic-upgrade.conf:
-#   REPO="owner/OpenWrt-Renzic"
-#   GITHUB_TOKEN=""   # only needed for private repos
-#   GITHUB_MIRROR=""  # optional custom mirror prefix; leave blank for auto Google-probe + 3s mirror race
+# Hybrid smart engine:
+#   - Overseas (www.google.com/generate_204 -> 204): direct GitHub
+#   - Domestic China: 4s hybrid probe -> >=1.5 MB/s CDN shortcut OR 6-shard parallel HTTP 206 Range download
+#   - Always cryptographically pins 64-hex SHA256 from official TLS api.github.com + sysupgrade -T!
 
 set -e
 
@@ -16,7 +16,9 @@ CONF_FILE="/etc/renzic-upgrade.conf"
 ASSET_BIN="openwrt-renzic-wr30u-sysupgrade.bin"
 ASSET_SHA="SHA256SUMS"
 WORK_DIR="/tmp/renzic-upgrade"
-AUTO_MIRRORS="https://edgeone.gh-proxy.org https://cdn.gh-proxy.org https://hk.gh-proxy.org https://gh-proxy.org https://v6.gh-proxy.org https://gh.catmak.name https://gh-proxy.com https://gh.nxnow.top https://ghproxy.net"
+SINGLE_MIRRORS="https://edgeone.gh-proxy.org https://cdn.gh-proxy.org https://hk.gh-proxy.org https://gh-proxy.org https://v6.gh-proxy.org"
+RANGE_MIRRORS="https://gh.catmak.name https://gh.nxnow.top https://ghproxy.net https://wget.la"
+SHARD_COUNT=6
 
 [ -f "$RELEASE_FILE" ] && . "$RELEASE_FILE"
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
@@ -42,15 +44,6 @@ make_dl_url() {
 	fi
 }
 
-curl_sha_with_mirror() {
-	_url="$(make_dl_url "$1" "$2")"
-	if [ -n "$GITHUB_TOKEN" ] && [ -z "$1" ]; then
-		curl -fsSL --connect-timeout 4 --max-time 6 -H "Authorization: Bearer $GITHUB_TOKEN" -o "$3" "$_url"
-	else
-		curl -fsSL --connect-timeout 4 --max-time 6 -o "$3" "$_url"
-	fi
-}
-
 curl_dl_with_mirror() {
 	_url="$(make_dl_url "$1" "$2")"
 	_slim="${4:-102400}"
@@ -71,38 +64,6 @@ extract_api_sha() {
 	printf '%s\n' "$1" | sed -n 's/.*SHA256 (`openwrt-renzic-wr30u-sysupgrade\.bin`)\*\*:[[:space:]]*`\([0-9a-fA-F]\{64\}\)`.*/\1/p' | tr 'A-F' 'a-f' | head -n 1
 }
 
-race_mirrors() {
-	_rdir="$WORK_DIR/race"
-	rm -rf "$_rdir"
-	mkdir -p "$_rdir"
-	_idx=0
-	for _m in $AUTO_MIRRORS; do
-		_idx=$((_idx + 1))
-		(
-			_out="$(curl -s -L -o /dev/null -w '%{http_code} %{size_download}' --connect-timeout 2 --max-time 3 "${_m}/${BIN_URL}" 2>/dev/null || echo '000 0')"
-			_hc="$(printf '%s' "$_out" | awk '{print $1}')"
-			_sz="$(printf '%s' "$_out" | awk '{print $2}')"
-			case "$_hc" in
-				200|206)
-					if [ -n "$_sz" ] && [ "$_sz" -gt 0 ] 2>/dev/null; then
-						printf '%s %s\n' "$_sz" "$_m" > "$_rdir/r_${_idx}"
-					fi
-					;;
-			esac
-		) &
-	done
-	wait
-	if ls "$_rdir"/r_* >/dev/null 2>&1; then
-		echo "Mirror 3s race ranking:" >&2
-		cat "$_rdir"/r_* | sort -k1 -nr | awk '{printf "  - %-32s (%.2f MB/3s)\n", $2, $1/1048576}' >&2
-		_ranked="$(cat "$_rdir"/r_* | sort -k1 -nr | awk '{print $2}' | tr '\n' ' ')"
-	else
-		_ranked=""
-	fi
-	rm -rf "$_rdir"
-	printf '%s' "$_ranked"
-}
-
 fetch_latest_meta() {
 	API_JSON="$(curl_api "https://api.github.com/repos/${REPO}/releases/latest")"
 	LATEST_TAG="$(printf '%s' "$API_JSON" | jsonfilter -e '@.tag_name' 2>/dev/null || true)"
@@ -110,6 +71,7 @@ fetch_latest_meta() {
 	LATEST_DATE="$(printf '%s' "$API_JSON" | jsonfilter -e '@.published_at' 2>/dev/null || true)"
 	LATEST_BODY="$(printf '%s' "$API_JSON" | jsonfilter -e '@.body' 2>/dev/null || true)"
 	BIN_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].browser_download_url" 2>/dev/null || true)"
+	BIN_SIZE="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].size" 2>/dev/null || true)"
 	SHA_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_SHA}\"].browser_download_url" 2>/dev/null || true)"
 	API_SHA="$(extract_api_sha "$LATEST_BODY")"
 
@@ -117,6 +79,142 @@ fetch_latest_meta() {
 		echo "ERROR: Failed to parse latest release assets from https://github.com/${REPO}/releases" >&2
 		exit 1
 	fi
+}
+
+hybrid_probe() {
+	_rdir="$WORK_DIR/race"
+	rm -rf "$_rdir"
+	mkdir -p "$_rdir"
+	_i=0
+	for _m in $SINGLE_MIRRORS; do
+		_i=$((_i + 1))
+		(
+			_out="$(curl -s -L -o /dev/null -w '%{http_code} %{size_download}' --connect-timeout 3 --max-time 4 "${_m}/${BIN_URL}" 2>/dev/null || echo '000 0')"
+			_hc="$(printf '%s' "$_out" | awk '{print $1}')"
+			_sz="$(printf '%s' "$_out" | awk '{print $2}')"
+			if [ "$_hc" = "200" ] && [ -n "$_sz" ] && [ "$_sz" -gt 32768 ] 2>/dev/null; then
+				printf '%s %s\n' "$_sz" "$_m" > "$_rdir/s_${_i}"
+			fi
+		) &
+	done
+	_j=0
+	for _m in $RANGE_MIRRORS; do
+		_j=$((_j + 1))
+		(
+			_out="$(curl -s -L -r 1048576-2097151 -o /dev/null -w '%{http_code} %{size_download}' --connect-timeout 3 --max-time 4 "${_m}/${BIN_URL}" 2>/dev/null || echo '000 0')"
+			_hc="$(printf '%s' "$_out" | awk '{print $1}')"
+			_sz="$(printf '%s' "$_out" | awk '{print $2}')"
+			if [ "$_hc" = "206" ] && [ -n "$_sz" ] && [ "$_sz" -gt 16384 ] 2>/dev/null; then
+				printf '%s %s\n' "$_sz" "$_m" > "$_rdir/r_${_j}"
+			fi
+		) &
+	done
+	wait
+
+	TOP_SINGLE_BYTES=0
+	TOP_SINGLE_MIRROR=""
+	RANKED_SINGLES=""
+	if ls "$_rdir"/s_* >/dev/null 2>&1; then
+		_top="$(cat "$_rdir"/s_* | sort -k1 -nr | head -n 1)"
+		TOP_SINGLE_BYTES="$(printf '%s' "$_top" | awk '{print $1}')"
+		TOP_SINGLE_MIRROR="$(printf '%s' "$_top" | awk '{print $2}')"
+		RANKED_SINGLES="$(cat "$_rdir"/s_* | sort -k1 -nr | awk '{print $2}' | tr '\n' ' ')"
+	fi
+
+	RANKED_RANGES=""
+	if ls "$_rdir"/r_* >/dev/null 2>&1; then
+		echo "206 Range mirrors ranked (4s probe):"
+		cat "$_rdir"/r_* | sort -k1 -nr | awk '{printf "  - %-30s (%.0f KB/s)\n", $2, $1/4096}'
+		RANKED_RANGES="$(cat "$_rdir"/r_* | sort -k1 -nr | awk '{print $2}' | tr '\n' ' ')"
+	fi
+	rm -rf "$_rdir"
+}
+
+download_one_shard() {
+	_idx="$1"
+	_start="$2"
+	_end="$3"
+	_expect="$4"
+	_primary="$5"
+	_fallbacks="$6"
+	_pdir="$WORK_DIR/parts"
+	_pfile="$_pdir/part_${_idx}"
+
+	for _m in $_primary $_fallbacks $_primary; do
+		[ -z "$_m" ] && continue
+		rm -f "$_pfile"
+		_url="$(make_dl_url "$_m" "$BIN_URL")"
+		_hc="$(curl -s -L -r "${_start}-${_end}" --connect-timeout 6 --speed-limit 30720 --speed-time 15 --max-time 240 -w '%{http_code}' -o "$_pfile" "$_url" 2>/dev/null || echo '000')"
+		_got="$(wc -c < "$_pfile" 2>/dev/null | tr -d ' ')"
+		if [ "$_hc" = "206" ] && [ "$_got" = "$_expect" ]; then
+			echo "1" > "$_pdir/ok_${_idx}"
+			echo "  [shard ${_idx}] OK via ${_m#https://} (${_expect} B)"
+			return 0
+		fi
+		rm -f "$_pfile"
+	done
+	return 1
+}
+
+download_sharded() {
+	_rmirrors="$1"
+	[ -z "$_rmirrors" ] && return 1
+	[ -z "$BIN_SIZE" ] || [ "$BIN_SIZE" -le 0 ] 2>/dev/null && return 1
+
+	_r1="$(printf '%s' "$_rmirrors" | awk '{print $1}')"
+	_r2="$(printf '%s' "$_rmirrors" | awk '{print $2}')"
+	_r3="$(printf '%s' "$_rmirrors" | awk '{print $3}')"
+	[ -z "$_r1" ] && return 1
+
+	echo "Launching ${SHARD_COUNT}-shard parallel HTTP 206 download..."
+	_pdir="$WORK_DIR/parts"
+	rm -rf "$_pdir"
+	mkdir -p "$_pdir"
+
+	_chunk=$(( (BIN_SIZE + SHARD_COUNT - 1) / SHARD_COUNT ))
+	_i=0
+	_wpids=""
+	while [ "$_i" -lt "$SHARD_COUNT" ]; do
+		_start=$(( _i * _chunk ))
+		_end=$(( _start + _chunk - 1 ))
+		[ "$_end" -ge "$BIN_SIZE" ] && _end=$(( BIN_SIZE - 1 ))
+		_expect=$(( _end - _start + 1 ))
+		if [ -n "$_r3" ]; then
+			case "$_i" in
+				0|1|2) _pm="$_r1"; _fb="$_r2 $_r3" ;;
+				3|4)   _pm="$_r2"; _fb="$_r1 $_r3" ;;
+				*)     _pm="$_r3"; _fb="$_r1 $_r2" ;;
+			esac
+		elif [ -n "$_r2" ]; then
+			case "$_i" in
+				0|1|2|3) _pm="$_r1"; _fb="$_r2" ;;
+				*)       _pm="$_r2"; _fb="$_r1" ;;
+			esac
+		else
+			_pm="$_r1"; _fb=""
+		fi
+		download_one_shard "$_i" "$_start" "$_end" "$_expect" "$_pm" "$_fb" &
+		_wpids="$_wpids $!"
+		_i=$((_i + 1))
+	done
+
+	_ok=1
+	for _wp in $_wpids; do
+		if ! wait "$_wp"; then _ok=0; fi
+	done
+	[ "$_ok" -ne 1 ] && { rm -rf "$_pdir"; return 1; }
+
+	rm -f "$WORK_DIR/$ASSET_BIN"
+	: > "$WORK_DIR/$ASSET_BIN"
+	_i=0
+	while [ "$_i" -lt "$SHARD_COUNT" ]; do
+		[ -f "$_pdir/ok_${_i}" ] || { rm -rf "$_pdir" "$WORK_DIR/$ASSET_BIN"; return 1; }
+		cat "$_pdir/part_${_i}" >> "$WORK_DIR/$ASSET_BIN"
+		rm -f "$_pdir/part_${_i}"
+		_i=$((_i + 1))
+	done
+	rm -rf "$_pdir"
+	return 0
 }
 
 cmd_check() {
@@ -157,66 +255,49 @@ cmd_run() {
 	mkdir -p "$WORK_DIR"
 	trap 'rm -rf "$WORK_DIR"' EXIT
 
+	DL_OK=0
 	if [ -n "$GITHUB_MIRROR" ]; then
-		CANDIDATES="$GITHUB_MIRROR __DIRECT__"
 		echo "Route      : Custom mirror ($GITHUB_MIRROR)"
+		if curl_dl_with_mirror "$GITHUB_MIRROR" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 51200 20; then
+			DL_OK=1
+		elif curl_dl_with_mirror "" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 20480 25; then
+			DL_OK=1
+		fi
 	elif is_overseas_net; then
-		CANDIDATES="__DIRECT__ $AUTO_MIRRORS"
 		echo "Route      : Overseas / proxied network (Google 204 OK) -> direct GitHub"
+		if curl_dl_with_mirror "" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 51200 20; then
+			DL_OK=1
+		fi
 	else
-		echo "Route      : Domestic network (Google unreachable) -> racing 9 mirrors for 3s..."
-		RACED="$(race_mirrors)"
-		if [ -n "$RACED" ]; then
-			CANDIDATES="$RACED __DIRECT__"
-		else
-			CANDIDATES="$AUTO_MIRRORS __DIRECT__"
+		echo "Route      : Domestic network -> 4s hybrid probe (CDN + 206 Range mirrors)..."
+		hybrid_probe
+		if [ -n "$TOP_SINGLE_MIRROR" ] && [ "${TOP_SINGLE_BYTES:-0}" -ge 6291456 ] 2>/dev/null; then
+			echo "Fast CDN detected ($TOP_SINGLE_MIRROR >= 1.5 MB/s), trying single-stream first..."
+			if curl_dl_with_mirror "$TOP_SINGLE_MIRROR" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 204800 10; then
+				DL_OK=1
+			fi
+		fi
+		if [ "$DL_OK" -ne 1 ] && [ -n "$RANKED_RANGES" ]; then
+			if download_sharded "$RANKED_RANGES"; then
+				DL_OK=1
+			fi
+		fi
+		if [ "$DL_OK" -ne 1 ]; then
+			for _cand in ${RANKED_SINGLES:-$SINGLE_MIRRORS} __DIRECT__; do
+				if [ "$_cand" = "__DIRECT__" ]; then
+					echo "Fallback: direct GitHub..."
+					if curl_dl_with_mirror "" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 20480 25; then
+						DL_OK=1; break
+					fi
+				else
+					echo "Fallback: $_cand ..."
+					if curl_dl_with_mirror "$_cand" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" 51200 20; then
+						DL_OK=1; break
+					fi
+				fi
+			done
 		fi
 	fi
-
-	TOTAL_CAND=0
-	for _c in $CANDIDATES; do
-		TOTAL_CAND=$((TOTAL_CAND + 1))
-	done
-
-	DL_OK=0
-	EXP_SHA=""
-	CAND_IDX=0
-	for cand in $CANDIDATES; do
-		CAND_IDX=$((CAND_IDX + 1))
-		if [ "$cand" = "__DIRECT__" ]; then
-			M_PREFIX=""
-			LABEL="direct GitHub"
-		else
-			M_PREFIX="$cand"
-			LABEL="$cand"
-		fi
-		if [ "$CAND_IDX" -lt "$TOTAL_CAND" ]; then
-			SLIM=102400
-			STIME=12
-		else
-			SLIM=20480
-			STIME=25
-		fi
-		rm -f "$WORK_DIR/$ASSET_SHA" "$WORK_DIR/$ASSET_BIN"
-		echo "Trying [$CAND_IDX/$TOTAL_CAND] $LABEL ..."
-		if ! curl_sha_with_mirror "$M_PREFIX" "$SHA_URL" "$WORK_DIR/$ASSET_SHA"; then
-			continue
-		fi
-		EXP_SHA="$(grep " ${ASSET_BIN}$" "$WORK_DIR/$ASSET_SHA" | awk '{print $1}' | tr 'A-F' 'a-f' | head -n 1)"
-		if [ -z "$EXP_SHA" ]; then
-			continue
-		fi
-		if [ -n "$API_SHA" ] && [ "$EXP_SHA" != "$API_SHA" ]; then
-			echo "WARN: $LABEL SHA256SUMS mismatch against official GitHub API pin, skipping!" >&2
-			continue
-		fi
-		echo "Downloading $ASSET_BIN via $LABEL ..."
-		if curl_dl_with_mirror "$M_PREFIX" "$BIN_URL" "$WORK_DIR/$ASSET_BIN" "$SLIM" "$STIME"; then
-			DL_OK=1
-			break
-		fi
-		rm -f "$WORK_DIR/$ASSET_BIN"
-	done
 
 	if [ "$DL_OK" -ne 1 ]; then
 		echo "ERROR: All download routes failed!" >&2
@@ -225,8 +306,12 @@ cmd_run() {
 
 	echo "Verifying official SHA256 checksum ..."
 	GOT_SHA="$(sha256sum "$WORK_DIR/$ASSET_BIN" | awk '{print $1}' | tr 'A-F' 'a-f')"
-	PIN_SHA="${API_SHA:-$EXP_SHA}"
-	if [ -z "$PIN_SHA" ] || [ "$PIN_SHA" != "$GOT_SHA" ] || [ "$EXP_SHA" != "$GOT_SHA" ]; then
+	PIN_SHA="$API_SHA"
+	if [ -z "$PIN_SHA" ]; then
+		curl_dl_with_mirror "" "$SHA_URL" "$WORK_DIR/$ASSET_SHA" 1024 15 || true
+		PIN_SHA="$(grep " ${ASSET_BIN}$" "$WORK_DIR/$ASSET_SHA" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f' | head -n 1)"
+	fi
+	if [ -z "$PIN_SHA" ] || [ "$PIN_SHA" != "$GOT_SHA" ]; then
 		echo "ERROR: SHA256 mismatch! official=$PIN_SHA got=$GOT_SHA" >&2
 		exit 1
 	fi

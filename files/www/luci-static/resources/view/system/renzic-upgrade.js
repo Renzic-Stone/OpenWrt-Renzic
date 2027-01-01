@@ -350,7 +350,8 @@ return view.extend({
 		const pct = (tot > 0) ? Math.min(100, Math.round(dl * 100 / tot)) : 0;
 		const curRoute = p.route || '';
 		const now = Date.now();
-		if (stage === 'downloading_bin' && dl > 0) {
+		const isDl = (stage === 'downloading_bin' || stage === 'downloading_shards');
+		if (isDl && dl > 0) {
 			if (this.lastSampleTime > 0 && curRoute === this.lastSampleRoute && dl >= this.lastSampleBytes) {
 				const dt = (now - this.lastSampleTime) / 1000;
 				if (dt >= 0.5) {
@@ -369,7 +370,7 @@ return view.extend({
 			this.lastSpeedBps = 0;
 		}
 
-		const speedStr = (stage === 'downloading_bin' && this.lastSpeedBps > 0)
+		const speedStr = (isDl && this.lastSpeedBps > 0)
 			? (' | 速率：' + formatSpeed(this.lastSpeedBps))
 			: '';
 		const routeText = curRoute ? (' | 路线：' + curRoute) : '';
