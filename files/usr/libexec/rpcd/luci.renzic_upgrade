@@ -1,9 +1,12 @@
 #!/bin/sh
 # rpcd ubus backend for LuCI "Renzic 固件更新" (luci.renzic_upgrade)
 # Pure POSIX sh + jshn + jsonfilter + curl + sha256sum + sysupgrade
-# Smart routing: probes https://www.google.com/generate_204 (<=3s);
-# overseas -> direct GitHub; mainland China -> auto-failover verified mirrors,
-# while cryptographically pinning SHA256 from official TLS api.github.com!
+# Smart routing:
+#   1. Probes https://www.google.com/generate_204 (<=3s)
+#   2. Overseas -> direct GitHub
+#   3. Domestic -> 3s parallel race across 9 mirrors, ranked by real throughput,
+#      auto-failover if speed < 100 KB/s for 12s,
+#      while cryptographically pinning 64-hex SHA256 from official TLS api.github.com!
 
 . /usr/share/libubox/jshn.sh
 
@@ -17,7 +20,8 @@ PID_FILE="$WORK_DIR/worker.pid"
 BIN_FILE="$WORK_DIR/firmware.bin"
 SHA_FILE="$WORK_DIR/SHA256SUMS"
 LOG_FILE="$WORK_DIR/worker.log"
-AUTO_MIRRORS="https://hk.gh-proxy.org https://cdn.gh-proxy.org https://gh-proxy.org https://edgeone.gh-proxy.org https://ghproxy.net"
+RACE_DIR="$WORK_DIR/race"
+AUTO_MIRRORS="https://edgeone.gh-proxy.org https://cdn.gh-proxy.org https://hk.gh-proxy.org https://gh-proxy.org https://v6.gh-proxy.org https://gh.catmak.name https://gh-proxy.com https://gh.nxnow.top https://ghproxy.net"
 
 load_cfg() {
 	REPO=""
@@ -55,14 +59,29 @@ make_dl_url() {
 }
 
 curl_dl_with_mirror() {
-	# args: mirror_prefix raw_url out_file
+	# args: mirror_prefix raw_url out_file speed_limit speed_time
 	_url="$(make_dl_url "$1" "$2")"
+	_slim="${4:-102400}"
+	_stime="${5:-12}"
 	if [ -n "$GITHUB_TOKEN" ] && [ -z "$1" ]; then
-		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 \
+		curl -fSL --connect-timeout 8 --speed-limit "$_slim" --speed-time "$_stime" --max-time 600 \
 			-H "Authorization: Bearer $GITHUB_TOKEN" \
 			-o "$3" "$_url"
 	else
-		curl -fSL --connect-timeout 10 --speed-limit 20480 --speed-time 25 --max-time 600 \
+		curl -fSL --connect-timeout 8 --speed-limit "$_slim" --speed-time "$_stime" --max-time 600 \
+			-o "$3" "$_url"
+	fi
+}
+
+curl_sha_with_mirror() {
+	# args: mirror_prefix raw_url out_file
+	_url="$(make_dl_url "$1" "$2")"
+	if [ -n "$GITHUB_TOKEN" ] && [ -z "$1" ]; then
+		curl -fsSL --connect-timeout 4 --max-time 6 \
+			-H "Authorization: Bearer $GITHUB_TOKEN" \
+			-o "$3" "$_url"
+	else
+		curl -fsSL --connect-timeout 4 --max-time 6 \
 			-o "$3" "$_url"
 	fi
 }
@@ -73,8 +92,33 @@ is_overseas_net() {
 }
 
 extract_api_sha() {
-	# Extract authoritative 64-hex SHA256 pinned in official api.github.com release notes
 	printf '%s\n' "$1" | sed -n 's/.*SHA256 (`openwrt-renzic-wr30u-sysupgrade\.bin`)\*\*:[[:space:]]*`\([0-9a-fA-F]\{64\}\)`.*/\1/p' | tr 'A-F' 'a-f' | head -n 1
+}
+
+race_mirrors() {
+	# Parallel 3s throughput race against actual BIN_URL; outputs mirrors sorted fastest first
+	rm -rf "$RACE_DIR"
+	mkdir -p "$RACE_DIR"
+	_idx=0
+	for _m in $AUTO_MIRRORS; do
+		_idx=$((_idx + 1))
+		(
+			_out="$(curl -s -L -o /dev/null -w '%{http_code} %{size_download}' --connect-timeout 2 --max-time 3 "${_m}/${BIN_URL}" 2>/dev/null || echo '000 0')"
+			_hc="$(printf '%s' "$_out" | awk '{print $1}')"
+			_sz="$(printf '%s' "$_out" | awk '{print $2}')"
+			case "$_hc" in
+				200|206)
+					if [ -n "$_sz" ] && [ "$_sz" -gt 0 ] 2>/dev/null; then
+						printf '%s %s\n' "$_sz" "$_m" > "$RACE_DIR/r_${_idx}"
+					fi
+					;;
+			esac
+		) &
+	done
+	wait
+	_ranked="$(cat "$RACE_DIR"/r_* 2>/dev/null | sort -k1 -nr | awk '{print $2}' | tr '\n' ' ')"
+	rm -rf "$RACE_DIR"
+	printf '%s' "$_ranked"
 }
 
 json_error() {
@@ -190,7 +234,7 @@ run_worker() {
 	echo "$$" > "$PID_FILE"
 	: > "$LOG_FILE"
 	CURL_PID=""
-	trap '[ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null || true; rm -f "$PID_FILE" "$BIN_FILE"; exit 1' TERM INT
+	trap '[ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null || true; rm -rf "$RACE_DIR" "$PID_FILE" "$BIN_FILE"; exit 1' TERM INT
 
 	if ! fetch_release_vars; then
 		write_state "error" "$FETCH_ERR" "" "0" "" ""
@@ -206,27 +250,40 @@ run_worker() {
 		exit 1
 	fi
 
-	# Build ordered candidate route list: "__DIRECT__" means official github.com
 	if [ -n "$GITHUB_MIRROR" ]; then
 		CANDIDATES="$GITHUB_MIRROR __DIRECT__"
 		NET_HINT="已配置自定义镜像"
 	else
-		write_state "probing" "正在探测网络环境（Google 连通性）以自动选择最快线路..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "探测中..."
+		write_state "probing" "正在探测网络环境（Google 连通性）..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "探测中..."
 		if is_overseas_net; then
 			CANDIDATES="__DIRECT__ $AUTO_MIRRORS"
 			NET_HINT="海外/代理环境"
 		else
-			CANDIDATES="$AUTO_MIRRORS __DIRECT__"
-			NET_HINT="国内环境，自动启用镜像加速"
+			write_state "probing" "国内环境，正在对 9 个镜像站进行 3 秒并行测速择优..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "并行竞速中..."
+			RACED="$(race_mirrors)"
+			if [ -n "$RACED" ]; then
+				CANDIDATES="$RACED __DIRECT__"
+			else
+				CANDIDATES="$AUTO_MIRRORS __DIRECT__"
+			fi
+			NET_HINT="国内竞速优选"
 		fi
 	fi
+
+	# Count total candidates so the final fallback uses relaxed speed limit
+	TOTAL_CAND=0
+	for _c in $CANDIDATES; do
+		TOTAL_CAND=$((TOTAL_CAND + 1))
+	done
 
 	rm -f "$BIN_FILE" "$SHA_FILE"
 	DL_OK=0
 	CHOSEN_ROUTE=""
 	EXP_SHA=""
+	CAND_IDX=0
 
 	for cand in $CANDIDATES; do
+		CAND_IDX=$((CAND_IDX + 1))
 		if [ "$cand" = "__DIRECT__" ]; then
 			M_PREFIX=""
 			ROUTE_LABEL="直连 GitHub"
@@ -235,9 +292,17 @@ run_worker() {
 			ROUTE_LABEL="镜像 ${cand#https://}"
 		fi
 
+		if [ "$CAND_IDX" -lt "$TOTAL_CAND" ]; then
+			SLIM=102400
+			STIME=12
+		else
+			SLIM=20480
+			STIME=25
+		fi
+
 		rm -f "$SHA_FILE" "$BIN_FILE"
-		write_state "downloading_sha" "${NET_HINT}，正在获取 SHA256SUMS 校验清单..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
-		curl_dl_with_mirror "$M_PREFIX" "$SHA_URL" "$SHA_FILE" >>"$LOG_FILE" 2>&1 &
+		write_state "downloading_sha" "${NET_HINT}（第 ${CAND_IDX}/${TOTAL_CAND} 路），获取校验清单..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
+		curl_sha_with_mirror "$M_PREFIX" "$SHA_URL" "$SHA_FILE" >>"$LOG_FILE" 2>&1 &
 		CURL_PID=$!
 		if ! wait "$CURL_PID"; then
 			CURL_PID=""
@@ -249,13 +314,12 @@ run_worker() {
 		if [ -z "$EXP_SHA" ]; then
 			continue
 		fi
-		# Anti-tamper check: if official api.github.com pinned SHA256, SHA256SUMS must match it!
 		if [ -n "$API_SHA" ] && [ "$EXP_SHA" != "$API_SHA" ]; then
 			continue
 		fi
 
-		write_state "downloading_bin" "正在下载固件镜像..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
-		curl_dl_with_mirror "$M_PREFIX" "$BIN_URL" "$BIN_FILE" >>"$LOG_FILE" 2>&1 &
+		write_state "downloading_bin" "正在下载固件镜像（低于 100 KB/s 将自动切换备援节点）..." "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$ROUTE_LABEL"
+		curl_dl_with_mirror "$M_PREFIX" "$BIN_URL" "$BIN_FILE" "$SLIM" "$STIME" >>"$LOG_FILE" 2>&1 &
 		CURL_PID=$!
 		if wait "$CURL_PID"; then
 			CURL_PID=""
@@ -279,7 +343,7 @@ run_worker() {
 	_pin_sha="${API_SHA:-$EXP_SHA}"
 	if [ -z "$_pin_sha" ] || [ "$_got_sha" != "$_pin_sha" ] || [ "$_got_sha" != "$EXP_SHA" ]; then
 		rm -f "$BIN_FILE"
-		write_state "error" "SHA256 校验失败（官方期望 ${_pin_sha:-空}，实测 ${_got_sha:-空}），已删除损坏/异常文件" "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$CHOSEN_ROUTE"
+		write_state "error" "SHA256 校验失败（官方期望 ${_pin_sha:-空}，实测 ${_got_sha:-空}），已删除异常文件" "$LATEST_TAG" "${BIN_SIZE:-0}" "" "$CHOSEN_ROUTE"
 		rm -f "$PID_FILE"
 		exit 1
 	fi
@@ -329,7 +393,6 @@ do_progress() {
 	_running=0
 	worker_running && _running=1
 
-	# Detect unexpectedly dead worker
 	if [ "$_running" -eq 0 ]; then
 		case "$ST_STAGE" in
 			starting|probing|downloading_sha|downloading_bin|verifying_sha|testing_sysupgrade)
@@ -339,7 +402,6 @@ do_progress() {
 		esac
 	fi
 
-	# If ready, confirm file still exists
 	if [ "$ST_STAGE" = "ready" ] && [ ! -f "$BIN_FILE" ]; then
 		ST_STAGE="idle"
 		ST_MSG=""

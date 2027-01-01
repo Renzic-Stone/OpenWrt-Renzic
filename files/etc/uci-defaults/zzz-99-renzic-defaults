@@ -38,6 +38,8 @@ uci commit system
 uci set luci.main.lang='zh_cn'
 uci set luci.main.mediaurlbase='/luci-static/design'
 uci -q delete luci.main.autoupgrade_fm || true
+# Refresh JS mtime on each upgrade so browsers automatically bust cached view JS
+touch /www/luci-static/resources/view/system/renzic-upgrade.js 2>/dev/null || true
 CUR_DIAG="$(uci -q get luci.diag.ping)"
 if [ -z "$CUR_DIAG" ] || [ "$CUR_DIAG" = "openwrt.ai" ]; then
 	uci set luci.diag.dns='www.baidu.com'

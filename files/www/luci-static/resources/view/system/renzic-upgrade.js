@@ -46,6 +46,12 @@ function formatMiB(bytes) {
 	return (bytes / 1048576).toFixed(2) + ' MiB';
 }
 
+function formatSpeed(bps) {
+	if (!bps || bps <= 0) return '';
+	if (bps >= 1048576) return (bps / 1048576).toFixed(2) + ' MB/s';
+	return (bps / 1024).toFixed(0) + ' KB/s';
+}
+
 function formatDate(iso) {
 	if (!iso) return '-';
 	try {
@@ -66,6 +72,10 @@ return view.extend({
 	pollFn: null,
 	latestInfo: null,
 	statusInfo: null,
+	lastSampleBytes: 0,
+	lastSampleTime: 0,
+	lastSampleRoute: '',
+	lastSpeedBps: 0,
 
 	load: function() {
 		return Promise.all([
@@ -290,7 +300,13 @@ return view.extend({
 			prepBtn.disabled = !!(p && p.running);
 		}
 
-		if (stage === 'idle') return;
+		if (stage === 'idle') {
+			this.lastSampleBytes = 0;
+			this.lastSampleTime = 0;
+			this.lastSampleRoute = '';
+			this.lastSpeedBps = 0;
+			return;
+		}
 
 		if (stage === 'error') {
 			box.appendChild(E('div', { 'class': 'alert-message warning' }, [
@@ -332,7 +348,31 @@ return view.extend({
 		const dl = p.downloaded_bytes || 0;
 		const tot = p.total_bytes || 0;
 		const pct = (tot > 0) ? Math.min(100, Math.round(dl * 100 / tot)) : 0;
-		const routeText = p.route ? (' | 路线：' + p.route) : '';
+		const curRoute = p.route || '';
+		const now = Date.now();
+		if (stage === 'downloading_bin' && dl > 0) {
+			if (this.lastSampleTime > 0 && curRoute === this.lastSampleRoute && dl >= this.lastSampleBytes) {
+				const dt = (now - this.lastSampleTime) / 1000;
+				if (dt >= 0.5) {
+					this.lastSpeedBps = (dl - this.lastSampleBytes) / dt;
+				}
+			} else {
+				this.lastSpeedBps = 0;
+			}
+			this.lastSampleBytes = dl;
+			this.lastSampleTime = now;
+			this.lastSampleRoute = curRoute;
+		} else {
+			this.lastSampleBytes = 0;
+			this.lastSampleTime = 0;
+			this.lastSampleRoute = curRoute;
+			this.lastSpeedBps = 0;
+		}
+
+		const speedStr = (stage === 'downloading_bin' && this.lastSpeedBps > 0)
+			? (' | 速率：' + formatSpeed(this.lastSpeedBps))
+			: '';
+		const routeText = curRoute ? (' | 路线：' + curRoute) : '';
 
 		box.appendChild(E('div', { 'style': 'padding: 12px 14px; border-radius: 8px; border: 1px solid rgba(59,130,246,0.4); background: rgba(59,130,246,0.08);' }, [
 			makeLoadingRow(p.message || '正在处理中...', 'margin-bottom: 8px;'),
@@ -340,7 +380,7 @@ return view.extend({
 				E('div', { 'style': 'height: 100%; width: ' + pct + '%; background: #3b82f6; transition: width 0.3s ease;' })
 			]),
 			E('div', { 'style': 'margin-top: 6px; font-size: 12px; opacity: 0.85;' },
-				(tot > 0 ? ('进度：' + formatMiB(dl) + ' / ' + formatMiB(tot) + '（' + pct + '%）') : '准备中...') + routeText)
+				(tot > 0 && dl > 0 ? ('进度：' + formatMiB(dl) + ' / ' + formatMiB(tot) + '（' + pct + '%）') : '准备中...') + speedStr + routeText)
 		]));
 	},
 
