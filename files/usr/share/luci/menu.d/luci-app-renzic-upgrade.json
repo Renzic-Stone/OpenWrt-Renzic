@@ -1,0 +1,13 @@
+{
+	"admin/system/renzic-upgrade": {
+		"title": "Renzic 固件更新",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "system/renzic-upgrade"
+		},
+		"depends": {
+			"acl": [ "luci-app-renzic-upgrade" ]
+		}
+	}
+}

@@ -2,6 +2,28 @@
 # OpenWrt · Renzic Edition first-boot & idempotent UI defaults
 # Runs once per firmware flash via /etc/init.d/boot, then auto-deletes on exit 0.
 
+# 0. Stamp Renzic Edition display version into /usr/lib/os-release & /etc/openwrt_release
+# (Safe: /etc/opkg/distfeeds.conf uses explicit feed URLs and does not depend on display text.)
+if [ -f /etc/renzic-release ]; then
+	. /etc/renzic-release
+	RENZIC_DESC="OpenWrt ${RENZIC_DIST:-25.12.7} - Renzic Edition (${RENZIC_TAG:-custom})"
+	if [ -f /usr/lib/os-release ]; then
+		sed -i \
+			-e "s|^PRETTY_NAME=.*|PRETTY_NAME=\"OpenWrt ${RENZIC_DIST:-25.12.7} (Renzic Edition)\"|" \
+			-e "s|^OPENWRT_RELEASE=.*|OPENWRT_RELEASE=\"${RENZIC_DESC}\"|" \
+			-e "s|^BUILD_ID=.*|BUILD_ID=\"${RENZIC_TAG:-custom}\"|" \
+			-e "s|^HOME_URL=.*|HOME_URL=\"https://github.com/${REPO}\"|" \
+			/usr/lib/os-release
+	fi
+	if [ -f /etc/openwrt_release ]; then
+		sed -i \
+			-e "s|^DISTRIB_ID=.*|DISTRIB_ID='OpenWrt'|" \
+			-e "s|^DISTRIB_REVISION=.*|DISTRIB_REVISION='${RENZIC_TAG:-custom}'|" \
+			-e "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION='${RENZIC_DESC}'|" \
+			/etc/openwrt_release
+	fi
+fi
+
 # 1. Always keep harmless UI polish & timezone consistent without clobbering custom user settings
 CUR_HOST="$(uci -q get system.@system[0].hostname)"
 if [ -z "$CUR_HOST" ] || [ "$CUR_HOST" = "Kwrt" ]; then
@@ -15,6 +37,7 @@ uci commit system
 
 uci set luci.main.lang='zh_cn'
 uci set luci.main.mediaurlbase='/luci-static/design'
+uci -q delete luci.main.autoupgrade_fm || true
 CUR_DIAG="$(uci -q get luci.diag.ping)"
 if [ -z "$CUR_DIAG" ] || [ "$CUR_DIAG" = "openwrt.ai" ]; then
 	uci set luci.diag.dns='www.baidu.com'

@@ -80,7 +80,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_build }}" = "true" ]; then
             echo "Force build requested."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s' "$LAST_BODY" | grep -Fq "Fingerprint: \`${FINGERPRINT}\`"; then
+          elif printf '%s' "$LAST_BODY" | grep -Fq "\`${FINGERPRINT}\`"; then
             echo "No upstream or recipe change since latest release. Skipping build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
@@ -132,6 +132,7 @@ jobs:
           find /tmp/custom_files -type f -exec sed -i 's/\r$//' {} +
           chmod 755 /tmp/custom_files/etc/uci-defaults/zzz-99-renzic-defaults
           chmod 755 /tmp/custom_files/usr/bin/renzic-upgrade
+          chmod 755 /tmp/custom_files/usr/libexec/rpcd/luci.renzic_upgrade
 
           # Stamp banner with live version, kernel, and build date
           sed -i \
@@ -140,13 +141,14 @@ jobs:
             -e "s|__DATE__|${BUILD_DATE}|g" \
             /tmp/custom_files/etc/banner
 
-          # Stamp /etc/renzic-release for renzic-upgrade CLI
+          # Stamp /etc/renzic-release for renzic-upgrade CLI & LuCI updater
           cat <<EOF > /tmp/custom_files/etc/renzic-release
           REPO="${GITHUB_REPOSITORY}"
           RENZIC_TAG="${TAG}"
           RENZIC_DIST="${DIST_VER}"
           RENZIC_KERNEL="${KERNEL_VER}"
           RENZIC_BUILD_DATE="${BUILD_TIME}"
+          RENZIC_BUILD_SHORT_DATE="${BUILD_DATE}"
           RENZIC_FINGERPRINT="${FINGERPRINT}"
           EOF
 
@@ -192,7 +194,13 @@ jobs:
               exit 1
             fi
           done
-          echo "All required packages verified present in manifest!"
+          for banned in luci-app-ghfu luci-app-attendedsysupgrade luci-app-fan luci-theme-vantage luci-app-design-config; do
+            if grep -qE "^${banned} " "${MANIFEST_SRC}"; then
+              echo "ERROR: Banned package '${banned}' unexpectedly present in manifest!" >&2
+              exit 1
+            fi
+          done
+          echo "All required packages verified present and banned packages absent in manifest!"
 
           SIZE_BYTES="$(stat -c%s "${SYSUPG_SRC}")"
           SIZE_MIB="$(awk -v b="${SIZE_BYTES}" 'BEGIN{printf "%.2f", b/1048576}')"

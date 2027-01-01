@@ -1,0 +1,390 @@
+#!/bin/sh
+# rpcd ubus backend for LuCI "Renzic 固件更新" (luci.renzic_upgrade)
+# Pure POSIX sh + jshn + jsonfilter + curl + sha256sum + sysupgrade
+
+. /usr/share/libubox/jshn.sh
+
+RELEASE_FILE="/etc/renzic-release"
+CONF_FILE="/etc/renzic-upgrade.conf"
+ASSET_BIN="openwrt-renzic-wr30u-sysupgrade.bin"
+ASSET_SHA="SHA256SUMS"
+WORK_DIR="/tmp/renzic-web-upgrade"
+STATE_FILE="$WORK_DIR/state.sh"
+PID_FILE="$WORK_DIR/worker.pid"
+BIN_FILE="$WORK_DIR/firmware.bin"
+SHA_FILE="$WORK_DIR/SHA256SUMS"
+LOG_FILE="$WORK_DIR/worker.log"
+
+load_cfg() {
+	REPO=""
+	RENZIC_TAG=""
+	RENZIC_DIST=""
+	RENZIC_KERNEL=""
+	RENZIC_BUILD_DATE=""
+	RENZIC_FINGERPRINT=""
+	GITHUB_TOKEN=""
+	GITHUB_MIRROR=""
+	[ -f "$RELEASE_FILE" ] && . "$RELEASE_FILE"
+	[ -f "$CONF_FILE" ] && . "$CONF_FILE"
+}
+
+curl_api() {
+	if [ -n "$GITHUB_TOKEN" ]; then
+		curl -fsSL --max-time 20 \
+			-H "Accept: application/vnd.github+json" \
+			-H "Authorization: Bearer $GITHUB_TOKEN" \
+			"$1"
+	else
+		curl -fsSL --max-time 20 \
+			-H "Accept: application/vnd.github+json" \
+			"$1"
+	fi
+}
+
+dl_url() {
+	if [ -n "$GITHUB_MIRROR" ]; then
+		printf '%s/%s' "${GITHUB_MIRROR%/}" "$1"
+	else
+		printf '%s' "$1"
+	fi
+}
+
+curl_dl() {
+	_url="$(dl_url "$1")"
+	if [ -n "$GITHUB_TOKEN" ] && [ -z "$GITHUB_MIRROR" ]; then
+		curl -fSL --retry 2 --max-time 300 \
+			-H "Authorization: Bearer $GITHUB_TOKEN" \
+			-o "$2" "$_url"
+	else
+		curl -fSL --retry 2 --max-time 300 \
+			-o "$2" "$_url"
+	fi
+}
+
+json_error() {
+	json_init
+	json_add_boolean "ok" 0
+	json_add_string "error" "$1"
+	json_dump
+	json_cleanup
+}
+
+sh_quote() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+write_state() {
+	# args: stage message tag total_bytes sha256
+	mkdir -p "$WORK_DIR"
+	{
+		printf 'ST_STAGE=%s\n' "$(sh_quote "$1")"
+		printf 'ST_MSG=%s\n' "$(sh_quote "$2")"
+		printf 'ST_TAG=%s\n' "$(sh_quote "$3")"
+		printf 'ST_TOTAL=%s\n' "$(sh_quote "$4")"
+		printf 'ST_SHA=%s\n' "$(sh_quote "$5")"
+	} > "${STATE_FILE}.tmp"
+	mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+}
+
+worker_running() {
+	[ -f "$PID_FILE" ] || return 1
+	_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+	[ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null
+}
+
+do_status() {
+	load_cfg
+	_board="$(cat /tmp/sysinfo/board_name 2>/dev/null || echo 'unknown')"
+	_model="$(cat /tmp/sysinfo/model 2>/dev/null || echo 'Xiaomi Mi Router WR30U')"
+	_ov_tot="$(df -h /overlay 2>/dev/null | awk 'NR==2{print $2}')"
+	_ov_avl="$(df -h /overlay 2>/dev/null | awk 'NR==2{print $4}')"
+	_tmp_avl="$(df -h /tmp 2>/dev/null | awk 'NR==2{print $4}')"
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "repo" "${REPO:-}"
+	json_add_string "current_tag" "${RENZIC_TAG:-unknown}"
+	json_add_string "dist" "${RENZIC_DIST:-unknown}"
+	json_add_string "kernel" "${RENZIC_KERNEL:-$(uname -r)}"
+	json_add_string "build_date" "${RENZIC_BUILD_DATE:-unknown}"
+	json_add_string "fingerprint" "${RENZIC_FINGERPRINT:-}"
+	json_add_string "board" "$_board"
+	json_add_string "model" "$_model"
+	json_add_string "overlay_total" "${_ov_tot:-?}"
+	json_add_string "overlay_avail" "${_ov_avl:-?}"
+	json_add_string "tmp_avail" "${_tmp_avl:-?}"
+	json_dump
+	json_cleanup
+}
+
+fetch_release_vars() {
+	load_cfg
+	if [ -z "$REPO" ]; then
+		FETCH_ERR="未配置 GitHub 仓库（/etc/renzic-release 缺少 REPO）"
+		return 1
+	fi
+	API_JSON="$(curl_api "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null)" || {
+		FETCH_ERR="连接 GitHub API 失败，请检查路由器外网连通性或稍后重试"
+		return 1
+	}
+	LATEST_TAG="$(printf '%s' "$API_JSON" | jsonfilter -e '@.tag_name' 2>/dev/null || true)"
+	LATEST_NAME="$(printf '%s' "$API_JSON" | jsonfilter -e '@.name' 2>/dev/null || true)"
+	LATEST_DATE="$(printf '%s' "$API_JSON" | jsonfilter -e '@.published_at' 2>/dev/null || true)"
+	LATEST_URL="$(printf '%s' "$API_JSON" | jsonfilter -e '@.html_url' 2>/dev/null || true)"
+	LATEST_BODY="$(printf '%s' "$API_JSON" | jsonfilter -e '@.body' 2>/dev/null || true)"
+	BIN_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].browser_download_url" 2>/dev/null || true)"
+	BIN_SIZE="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].size" 2>/dev/null || true)"
+	SHA_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_SHA}\"].browser_download_url" 2>/dev/null || true)"
+
+	if [ -z "$LATEST_TAG" ] || [ -z "$BIN_URL" ] || [ -z "$SHA_URL" ]; then
+		FETCH_ERR="最新 Release 缺少 ${ASSET_BIN} 或 ${ASSET_SHA} 资产"
+		return 1
+	fi
+	return 0
+}
+
+do_check() {
+	if ! fetch_release_vars; then
+		json_error "$FETCH_ERR"
+		return 0
+	fi
+	_up_to_date=0
+	[ "${RENZIC_TAG:-}" = "$LATEST_TAG" ] && _up_to_date=1
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "repo" "$REPO"
+	json_add_string "current_tag" "${RENZIC_TAG:-unknown}"
+	json_add_string "latest_tag" "$LATEST_TAG"
+	json_add_string "latest_name" "${LATEST_NAME:-$LATEST_TAG}"
+	json_add_string "published_at" "${LATEST_DATE:-}"
+	json_add_string "html_url" "${LATEST_URL:-}"
+	json_add_string "body" "${LATEST_BODY:-}"
+	json_add_int "asset_size" "${BIN_SIZE:-0}"
+	json_add_boolean "up_to_date" "$_up_to_date"
+	json_dump
+	json_cleanup
+}
+
+run_worker() {
+	# Executed detached via: /usr/libexec/rpcd/luci.renzic_upgrade __worker
+	load_cfg
+	echo "$$" > "$PID_FILE"
+	: > "$LOG_FILE"
+	CURL_PID=""
+	trap '[ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null || true; rm -f "$PID_FILE" "$BIN_FILE"; exit 1' TERM INT
+
+	if ! fetch_release_vars; then
+		write_state "error" "$FETCH_ERR" "" "0" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+
+	# Safety check: require at least 110 MiB free in /tmp before downloading ~75 MiB firmware
+	_tmp_kb="$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')"
+	if [ -n "$_tmp_kb" ] && [ "$_tmp_kb" -lt 112640 ]; then
+		write_state "error" "/tmp 可用内存不足（需要至少 110 MiB）" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+
+	rm -f "$BIN_FILE" "$SHA_FILE"
+	write_state "downloading_sha" "正在下载 SHA256SUMS 校验清单..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+	curl_dl "$SHA_URL" "$SHA_FILE" >>"$LOG_FILE" 2>&1 &
+	CURL_PID=$!
+	if ! wait "$CURL_PID"; then
+		CURL_PID=""
+		write_state "error" "下载 SHA256SUMS 失败，请检查网络连接" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+	CURL_PID=""
+
+	write_state "downloading_bin" "正在从 GitHub 下载固件镜像..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+	curl_dl "$BIN_URL" "$BIN_FILE" >>"$LOG_FILE" 2>&1 &
+	CURL_PID=$!
+	if ! wait "$CURL_PID"; then
+		CURL_PID=""
+		rm -f "$BIN_FILE"
+		write_state "error" "下载固件镜像失败（连接中断或超时），已自动清理临时文件" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+	CURL_PID=""
+
+	write_state "verifying_sha" "下载完成，正在核对 SHA256 哈希..." "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+	_exp_sha="$(grep " ${ASSET_BIN}$" "$SHA_FILE" | awk '{print $1}' | head -n 1)"
+	_got_sha="$(sha256sum "$BIN_FILE" | awk '{print $1}')"
+	if [ -z "$_exp_sha" ] || [ "$_exp_sha" != "$_got_sha" ]; then
+		rm -f "$BIN_FILE"
+		write_state "error" "SHA256 校验失败（期望 ${_exp_sha:-空}，实测 ${_got_sha:-空}），已删除损坏文件" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+
+	write_state "testing_sysupgrade" "SHA256 校验通过，正在运行 sysupgrade -T 机型兼容性预检..." "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha"
+	_test_out="$(sysupgrade -T "$BIN_FILE" 2>&1)"
+	if [ $? -ne 0 ]; then
+		rm -f "$BIN_FILE"
+		write_state "error" "sysupgrade -T 机型校验未通过：${_test_out}" "$LATEST_TAG" "${BIN_SIZE:-0}" ""
+		rm -f "$PID_FILE"
+		exit 1
+	fi
+
+	write_state "ready" "SHA256 与 sysupgrade -T 双重校验全部通过，可以安全刷入" "$LATEST_TAG" "${BIN_SIZE:-0}" "$_got_sha"
+	rm -f "$PID_FILE"
+	exit 0
+}
+
+do_start_prepare() {
+	if worker_running; then
+		json_init
+		json_add_boolean "ok" 1
+		json_add_boolean "already_running" 1
+		json_dump
+		json_cleanup
+		return 0
+	fi
+	mkdir -p "$WORK_DIR"
+	write_state "starting" "正在连接 GitHub 获取固件地址..." "" "0" ""
+	/usr/libexec/rpcd/luci.renzic_upgrade __worker </dev/null >/dev/null 2>&1 &
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "started" 1
+	json_dump
+	json_cleanup
+}
+
+do_progress() {
+	ST_STAGE="idle"
+	ST_MSG=""
+	ST_TAG=""
+	ST_TOTAL="0"
+	ST_SHA=""
+	[ -f "$STATE_FILE" ] && . "$STATE_FILE"
+
+	_running=0
+	worker_running && _running=1
+
+	# Detect unexpectedly dead worker
+	if [ "$_running" -eq 0 ]; then
+		case "$ST_STAGE" in
+			starting|downloading_sha|downloading_bin|verifying_sha|testing_sysupgrade)
+				ST_STAGE="error"
+				ST_MSG="后台下载进程已意外终止，请重试"
+				;;
+		esac
+	fi
+
+	# If ready, confirm file still exists
+	if [ "$ST_STAGE" = "ready" ] && [ ! -f "$BIN_FILE" ]; then
+		ST_STAGE="idle"
+		ST_MSG=""
+		ST_SHA=""
+	fi
+
+	_dl_bytes=0
+	if [ -f "$BIN_FILE" ]; then
+		_dl_bytes="$(wc -c < "$BIN_FILE" 2>/dev/null | tr -d ' ')"
+		[ -z "$_dl_bytes" ] && _dl_bytes=0
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "stage" "$ST_STAGE"
+	json_add_string "message" "$ST_MSG"
+	json_add_string "tag" "$ST_TAG"
+	json_add_int "downloaded_bytes" "$_dl_bytes"
+	json_add_int "total_bytes" "${ST_TOTAL:-0}"
+	json_add_string "sha256" "$ST_SHA"
+	json_add_boolean "running" "$_running"
+	json_dump
+	json_cleanup
+}
+
+do_cancel() {
+	if worker_running; then
+		_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+		[ -n "$_pid" ] && kill "$_pid" 2>/dev/null || true
+	fi
+	rm -rf "$WORK_DIR"
+	json_init
+	json_add_boolean "ok" 1
+	json_dump
+	json_cleanup
+}
+
+do_flash() {
+	_input=""
+	if read -t 1 -r _input; then :; fi
+	_keep=1
+	if [ -n "$_input" ]; then
+		_k="$(printf '%s' "$_input" | jsonfilter -e '@.keep' 2>/dev/null || true)"
+		case "$_k" in
+			0|false) _keep=0 ;;
+			*) _keep=1 ;;
+		esac
+	fi
+
+	if worker_running; then
+		json_error "固件仍在下载校验中，请等待完成"
+		return 0
+	fi
+
+	ST_STAGE="idle"
+	ST_SHA=""
+	[ -f "$STATE_FILE" ] && . "$STATE_FILE"
+
+	if [ "$ST_STAGE" != "ready" ] || [ ! -f "$BIN_FILE" ] || [ -z "$ST_SHA" ]; then
+		json_error "没有已通过校验的待刷入固件，请先下载并校验"
+		return 0
+	fi
+
+	_recheck="$(sha256sum "$BIN_FILE" | awk '{print $1}')"
+	if [ "$_recheck" != "$ST_SHA" ]; then
+		json_error "刷入前二次 SHA256 复核失败，已中止刷机！"
+		return 0
+	fi
+
+	if [ "$_keep" -eq 0 ]; then
+		(sleep 2; exec sysupgrade -n "$BIN_FILE") </dev/null >/dev/null 2>&1 &
+	else
+		(sleep 2; exec sysupgrade "$BIN_FILE") </dev/null >/dev/null 2>&1 &
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "flashing" 1
+	json_add_boolean "keep" "$_keep"
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	__worker)
+		run_worker
+		;;
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"check": {},
+	"start_prepare": {},
+	"progress": {},
+	"cancel": {},
+	"flash": { "keep": true }
+}
+EOF
+		;;
+	call)
+		case "$2" in
+			status) do_status ;;
+			check) do_check ;;
+			start_prepare) do_start_prepare ;;
+			progress) do_progress ;;
+			cancel) do_cancel ;;
+			flash) do_flash ;;
+			*) json_error "Unknown method: $2" ;;
+		esac
+		;;
+esac

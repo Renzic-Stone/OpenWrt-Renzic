@@ -1,0 +1,23 @@
+{
+	"luci-app-renzic-upgrade": {
+		"description": "Grant access to OpenWrt Renzic Edition GitHub Releases updater",
+		"read": {
+			"ubus": {
+				"luci.renzic_upgrade": [
+					"status",
+					"check",
+					"progress"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.renzic_upgrade": [
+					"start_prepare",
+					"cancel",
+					"flash"
+				]
+			}
+		}
+	}
+}

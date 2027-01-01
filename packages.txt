@@ -17,6 +17,8 @@
 -nginx-ssl
 -nginx-mod-luci
 -nginx-mod-ubus
+-luci-app-ghfu
+-luci-app-attendedsysupgrade
 
 # === 轻量 Web 后台与标准主题（无重复 design-config） ===
 uhttpd
@@ -27,14 +29,12 @@ luci-light
 luci-theme-bootstrap
 luci-theme-design
 
-# === 核心 NAT、软硬件加速与在线更新 ===
+# === 核心 NAT 与软硬件加速（固件更新由内置 renzic-upgrade 命令行 + 网页端接管） ===
 kmod-nft-fullcone
 kmod-nft-offload
 kmod-tcp-bbr
 luci-app-upnp
 miniupnpd-nftables
-luci-app-attendedsysupgrade
-luci-app-ghfu
 
 # === 全能实用组件（全部焊进高压缩只读 /rom，省空间且恢复出厂不丢） ===
 luci-app-adguardhome
