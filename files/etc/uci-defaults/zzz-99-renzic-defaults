@@ -1,0 +1,57 @@
+#!/bin/sh
+# OpenWrt · Renzic Edition first-boot & idempotent UI defaults
+# Runs once per firmware flash via /etc/init.d/boot, then auto-deletes on exit 0.
+
+# 1. Always keep harmless UI polish & timezone consistent without clobbering custom user settings
+CUR_HOST="$(uci -q get system.@system[0].hostname)"
+if [ -z "$CUR_HOST" ] || [ "$CUR_HOST" = "Kwrt" ]; then
+	uci set system.@system[0].hostname='OpenWrt'
+fi
+uci set system.@system[0].links='0'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].conloglevel='4'
+uci commit system
+
+uci set luci.main.lang='zh_cn'
+uci set luci.main.mediaurlbase='/luci-static/design'
+CUR_DIAG="$(uci -q get luci.diag.ping)"
+if [ -z "$CUR_DIAG" ] || [ "$CUR_DIAG" = "openwrt.ai" ]; then
+	uci set luci.diag.dns='www.baidu.com'
+	uci set luci.diag.ping='www.baidu.com'
+	uci set luci.diag.route='www.baidu.com'
+fi
+uci commit luci
+
+# 2. Only on a brand-new clean install (NOT on keep-settings sysupgrade!)
+if [ ! -f /etc/renzic-initialized ]; then
+	# Safe default LAN IP (avoids 192.168.1.1 modem, 192.168.6.6 home router, 10.0.0.1 overseas)
+	CUR_LAN="$(uci -q get network.lan.ipaddr)"
+	case "$CUR_LAN" in
+		""|10.0.0.1*|192.168.1.1*)
+			uci set network.lan.ipaddr='192.168.58.1/24'
+			;;
+	esac
+	uci set network.globals.packet_steering='1'
+	uci commit network
+
+	# Enable modern firewall4 defaults: FullCone NAT + Hardware Offload + BBR
+	uci set firewall.@defaults[0].syn_flood='1'
+	uci set firewall.@defaults[0].drop_invalid='1'
+	uci set firewall.@defaults[0].tcpcca='bbr'
+	uci set firewall.@defaults[0].fullcone='1'
+	uci set firewall.@defaults[0].flow_offloading='1'
+	uci set firewall.@defaults[0].flow_offloading_hw='1'
+	uci commit firewall
+
+	# Keep unconfigured heavy/exposed daemons stopped & disabled by default on fresh install
+	for svc in tailscale lucky easytier bandix adguardhome ttyd nlbwmon; do
+		if [ -x "/etc/init.d/$svc" ]; then
+			/etc/init.d/$svc disable 2>/dev/null || true
+		fi
+	done
+
+	touch /etc/renzic-initialized
+fi
+
+exit 0

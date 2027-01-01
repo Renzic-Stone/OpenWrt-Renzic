@@ -1,0 +1,142 @@
+#!/bin/sh
+# renzic-upgrade — Check & safely upgrade OpenWrt · Renzic Edition from GitHub Releases
+# Usage:
+#   renzic-upgrade check
+#   renzic-upgrade run [--yes] [--clean]
+#
+# Optional overrides in /etc/renzic-upgrade.conf:
+#   REPO="owner/OpenWrt-Renzic"
+#   GITHUB_TOKEN=""   # only needed for private repos
+
+set -e
+
+RELEASE_FILE="/etc/renzic-release"
+CONF_FILE="/etc/renzic-upgrade.conf"
+ASSET_BIN="openwrt-renzic-wr30u-sysupgrade.bin"
+ASSET_SHA="SHA256SUMS"
+WORK_DIR="/tmp/renzic-upgrade"
+
+[ -f "$RELEASE_FILE" ] && . "$RELEASE_FILE"
+[ -f "$CONF_FILE" ] && . "$CONF_FILE"
+
+if [ -z "$REPO" ]; then
+	echo "ERROR: REPO not configured. Set REPO=\"owner/OpenWrt-Renzic\" in $CONF_FILE" >&2
+	exit 1
+fi
+
+curl_api() {
+	if [ -n "$GITHUB_TOKEN" ]; then
+		curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "$1"
+	else
+		curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" "$1"
+	fi
+}
+
+curl_dl() {
+	if [ -n "$GITHUB_TOKEN" ]; then
+		curl -fSL --max-time 180 -H "Authorization: Bearer $GITHUB_TOKEN" -o "$2" "$1"
+	else
+		curl -fSL --max-time 180 -o "$2" "$1"
+	fi
+}
+
+fetch_latest_meta() {
+	API_JSON="$(curl_api "https://api.github.com/repos/${REPO}/releases/latest")"
+	LATEST_TAG="$(printf '%s' "$API_JSON" | jsonfilter -e '@.tag_name' 2>/dev/null || true)"
+	LATEST_NAME="$(printf '%s' "$API_JSON" | jsonfilter -e '@.name' 2>/dev/null || true)"
+	LATEST_DATE="$(printf '%s' "$API_JSON" | jsonfilter -e '@.published_at' 2>/dev/null || true)"
+	BIN_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_BIN}\"].browser_download_url" 2>/dev/null || true)"
+	SHA_URL="$(printf '%s' "$API_JSON" | jsonfilter -e "@.assets[@.name=\"${ASSET_SHA}\"].browser_download_url" 2>/dev/null || true)"
+
+	if [ -z "$LATEST_TAG" ] || [ -z "$BIN_URL" ] || [ -z "$SHA_URL" ]; then
+		echo "ERROR: Failed to parse latest release assets from https://github.com/${REPO}/releases" >&2
+		exit 1
+	fi
+}
+
+cmd_check() {
+	echo "Repository : $REPO"
+	echo "Current    : ${RENZIC_TAG:-unknown} (Kernel ${RENZIC_KERNEL:-$(uname -r)}, Built ${RENZIC_BUILD_DATE:-unknown})"
+	fetch_latest_meta
+	echo "Latest     : $LATEST_TAG ($LATEST_NAME, Published $LATEST_DATE)"
+	if [ "${RENZIC_TAG:-}" = "$LATEST_TAG" ]; then
+		echo "Status     : UP TO DATE"
+		return 0
+	else
+		echo "Status     : UPDATE AVAILABLE -> run 'renzic-upgrade run' to upgrade"
+		return 0
+	fi
+}
+
+cmd_run() {
+	AUTO_YES=0
+	CLEAN_FLASH=0
+	for arg in "$@"; do
+		case "$arg" in
+			--yes|-y) AUTO_YES=1 ;;
+			--clean|-n) CLEAN_FLASH=1 ;;
+		esac
+	done
+
+	cmd_check
+	if [ "${RENZIC_TAG:-}" = "$LATEST_TAG" ] && [ "$AUTO_YES" -eq 0 ]; then
+		printf "Already on %s. Re-flash anyway? [y/N]: " "$LATEST_TAG"
+		read -r ans
+		case "$ans" in
+			y|Y|yes|YES) ;;
+			*) echo "Aborted."; exit 0 ;;
+		esac
+	fi
+
+	rm -rf "$WORK_DIR"
+	mkdir -p "$WORK_DIR"
+	trap 'rm -rf "$WORK_DIR"' EXIT
+
+	echo "Downloading $ASSET_SHA ..."
+	curl_dl "$SHA_URL" "$WORK_DIR/$ASSET_SHA"
+	echo "Downloading $ASSET_BIN ..."
+	curl_dl "$BIN_URL" "$WORK_DIR/$ASSET_BIN"
+
+	echo "Verifying SHA256 checksum ..."
+	EXP_SHA="$(grep " ${ASSET_BIN}$" "$WORK_DIR/$ASSET_SHA" | awk '{print $1}' | head -n 1)"
+	GOT_SHA="$(sha256sum "$WORK_DIR/$ASSET_BIN" | awk '{print $1}')"
+	if [ -z "$EXP_SHA" ] || [ "$EXP_SHA" != "$GOT_SHA" ]; then
+		echo "ERROR: SHA256 mismatch! expected=$EXP_SHA got=$GOT_SHA" >&2
+		exit 1
+	fi
+	echo "SHA256 OK: $GOT_SHA"
+
+	echo "Running sysupgrade -T compatibility test ..."
+	sysupgrade -T "$WORK_DIR/$ASSET_BIN"
+	echo "sysupgrade -T OK!"
+
+	MODE_DESC="KEEP settings (sysupgrade)"
+	SYSUPG_ARGS=""
+	if [ "$CLEAN_FLASH" -eq 1 ]; then
+		MODE_DESC="WIPE settings (sysupgrade -n)"
+		SYSUPG_ARGS="-n"
+	fi
+
+	if [ "$AUTO_YES" -eq 0 ]; then
+		printf "Ready to flash %s [%s]. DO NOT POWER OFF! Proceed? [y/N]: " "$LATEST_TAG" "$MODE_DESC"
+		read -r ans
+		case "$ans" in
+			y|Y|yes|YES) ;;
+			*) echo "Aborted before flashing."; exit 0 ;;
+		esac
+	fi
+
+	trap - EXIT
+	echo "Flashing $LATEST_TAG ($MODE_DESC)..."
+	# shellcheck disable=SC2086
+	exec sysupgrade $SYSUPG_ARGS "$WORK_DIR/$ASSET_BIN"
+}
+
+case "${1:-check}" in
+	check) cmd_check ;;
+	run) shift; cmd_run "$@" ;;
+	*)
+		echo "Usage: renzic-upgrade {check|run [--yes] [--clean]}"
+		exit 1
+		;;
+esac

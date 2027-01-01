@@ -1,0 +1,8 @@
+*.bin
+*.tar.zst
+*.tar.gz
+*.log
+build/
+tmp/
+.DS_Store
+Thumbs.db

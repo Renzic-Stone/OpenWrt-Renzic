@@ -1,0 +1,59 @@
+# OpenWrt · Renzic Edition — Package Recipe (Xiaomi Mi Router WR30U, 112M hanwckf U-Boot)
+# 每行一个包名；以 # 开头为注释；以 - 开头表示从默认出厂包中剔除。
+# 修改本文件并推送到 main 分支，GitHub Actions 将自动重新打包并发布新 Release。
+
+# === 剔除不需要的出厂包 ===
+-luci-app-fan
+-luci-app-kwall
+-luci-app-istorex
+-luci-app-store
+-luci-app-quickstart
+-quickstart
+-luci-theme-vantage
+-luci-app-vantage
+-luci-app-vantage-traffic
+-luci-app-adblock
+-luci-nginx
+-nginx-ssl
+-nginx-mod-luci
+-nginx-mod-ubus
+
+# === 轻量 Web 后台与标准主题（无重复 design-config） ===
+uhttpd
+uhttpd-mod-ubus
+luci-ssl
+px5g-mbedtls
+luci-light
+luci-theme-bootstrap
+luci-theme-design
+
+# === 核心 NAT、软硬件加速与在线更新 ===
+kmod-nft-fullcone
+kmod-nft-offload
+kmod-tcp-bbr
+luci-app-upnp
+miniupnpd-nftables
+luci-app-attendedsysupgrade
+luci-app-ghfu
+
+# === 全能实用组件（全部焊进高压缩只读 /rom，省空间且恢复出厂不丢） ===
+luci-app-adguardhome
+luci-app-lucky
+luci-app-easytier
+luci-app-bandix
+luci-app-wol
+luci-app-arpbind
+luci-app-nlbwmon
+luci-app-watchcat
+luci-app-ttyd
+luci-app-accesscontrol-plus
+luci-app-fwlive
+btop
+
+# === 异地互联与海外代理出口核心（不启用则 0 内存占用） ===
+kmod-wireguard
+wireguard-tools
+luci-proto-wireguard
+tailscale
+luci-app-tailscale
+sing-box-extended

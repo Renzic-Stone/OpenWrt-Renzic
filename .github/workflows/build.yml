@@ -1,0 +1,233 @@
+name: Build OpenWrt · Renzic Edition (WR30U)
+
+on:
+  schedule:
+    # 每天北京时间 12:00 轻量检测上游更新（无变化约 5 秒跳过，绝不重复编译）
+    - cron: '0 4 * * *'
+  push:
+    branches: [ main ]
+    paths:
+      - 'packages.txt'
+      - 'files/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '强制重新编译（即使上游和配置未变化）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_BASE: https://dl.openwrt.ai/releases/25.12/targets/mediatek/filogic
+  IMAGEBUILDER_NAME: kwrt-imagebuilder-mediatek-filogic.Linux-x86_64.tar.zst
+  PROFILE: xiaomi_mi-router-wr30u
+  # 112M hanwckf U-Boot 逻辑可用 UBI 为 108.5 MiB，设定 82 MiB 体积安全熔断阈值，确保刷完至少剩 ~20 MiB 可写 /overlay
+  MAX_IMAGE_BYTES: 85983232
+
+jobs:
+  check-upstream:
+    name: Check upstream & recipe fingerprint
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      fingerprint: ${{ steps.check.outputs.fingerprint }}
+      kernel_ver: ${{ steps.check.outputs.kernel_ver }}
+      dist_ver: ${{ steps.check.outputs.dist_ver }}
+      ib_etag: ${{ steps.check.outputs.ib_etag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute upstream + local recipe fingerprint
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          curl -fsSL --max-time 20 "${UPSTREAM_BASE}/profiles.json" -o /tmp/profiles.json
+          KERNEL_VER="$(jq -r '.linux_kernel.version // "unknown"' /tmp/profiles.json)"
+          DIST_VER="$(jq -r '.version_number // "25.12"' /tmp/profiles.json)"
+
+          HEAD_INFO="$(curl -fsSI --max-time 20 "${UPSTREAM_BASE}/${IMAGEBUILDER_NAME}")"
+          IB_ETAG="$(printf '%s\n' "$HEAD_INFO" | awk -F': ' 'tolower($1)=="etag"{gsub(/["\r]/,"",$2); print $2}' | head -n 1)"
+          IB_LM="$(printf '%s\n' "$HEAD_INFO" | awk -F': ' 'tolower($1)=="last-modified"{gsub(/\r/,"",$2); print $2}' | head -n 1)"
+          IB_KEY="${IB_ETAG:-$(printf '%s' "$IB_LM" | sha256sum | cut -c1-12)}"
+
+          RECIPE_HASH="$(
+            (
+              sha256sum packages.txt .github/workflows/build.yml
+              find files -type f | LC_ALL=C sort | xargs -r sha256sum
+            ) | sha256sum | cut -c1-12
+          )"
+
+          FINGERPRINT="${DIST_VER}_k${KERNEL_VER}_${IB_KEY}_${RECIPE_HASH}"
+          echo "kernel_ver=${KERNEL_VER}" >> "$GITHUB_OUTPUT"
+          echo "dist_ver=${DIST_VER}" >> "$GITHUB_OUTPUT"
+          echo "ib_etag=${IB_KEY}" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=${FINGERPRINT}" >> "$GITHUB_OUTPUT"
+
+          echo "Upstream Dist   : ${DIST_VER}"
+          echo "Upstream Kernel : ${KERNEL_VER}"
+          echo "ImageBuilder Key: ${IB_KEY}"
+          echo "Recipe Hash     : ${RECIPE_HASH}"
+          echo "Fingerprint     : ${FINGERPRINT}"
+
+          LAST_BODY="$(gh release view --json body -q .body 2>/dev/null || true)"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_build }}" = "true" ]; then
+            echo "Force build requested."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$LAST_BODY" | grep -Fq "Fingerprint: \`${FINGERPRINT}\`"; then
+            echo "No upstream or recipe change since latest release. Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Change detected! Proceeding to build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-release:
+    name: Build WR30U image & publish Release
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd file gawk unzip libncurses-dev zlib1g-dev python3 python3-setuptools rsync jq
+
+      - name: Download & extract Kwrt ImageBuilder
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 --max-time 300 "${UPSTREAM_BASE}/${IMAGEBUILDER_NAME}" -o /tmp/ib.tar.zst
+          mkdir -p /tmp/ib
+          tar --zstd -xf /tmp/ib.tar.zst -C /tmp/ib --strip-components=1
+          rm -f /tmp/ib.tar.zst
+
+      - name: Prepare overlay files & stamp release metadata
+        id: prep
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(TZ=Asia/Shanghai date '+%Y.%m.%d')"
+          BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          DIST_VER="${{ needs.check-upstream.outputs.dist_ver }}"
+          KERNEL_VER="${{ needs.check-upstream.outputs.kernel_ver }}"
+          FINGERPRINT="${{ needs.check-upstream.outputs.fingerprint }}"
+          TAG="v${BUILD_DATE}-${GITHUB_RUN_NUMBER}"
+
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          rm -rf /tmp/custom_files
+          cp -a files /tmp/custom_files
+
+          # Ensure Unix LF and executable bits
+          find /tmp/custom_files -type f -exec sed -i 's/\r$//' {} +
+          chmod 755 /tmp/custom_files/etc/uci-defaults/zzz-99-renzic-defaults
+          chmod 755 /tmp/custom_files/usr/bin/renzic-upgrade
+
+          # Stamp banner with live version, kernel, and build date
+          sed -i \
+            -e "s|__VERSION__|${DIST_VER}|g" \
+            -e "s|__KERNEL__|${KERNEL_VER}|g" \
+            -e "s|__DATE__|${BUILD_DATE}|g" \
+            /tmp/custom_files/etc/banner
+
+          # Stamp /etc/renzic-release for renzic-upgrade CLI
+          cat <<EOF > /tmp/custom_files/etc/renzic-release
+          REPO="${GITHUB_REPOSITORY}"
+          RENZIC_TAG="${TAG}"
+          RENZIC_DIST="${DIST_VER}"
+          RENZIC_KERNEL="${KERNEL_VER}"
+          RENZIC_BUILD_DATE="${BUILD_TIME}"
+          RENZIC_FINGERPRINT="${FINGERPRINT}"
+          EOF
+
+      - name: Build WR30U squashfs-sysupgrade image
+        id: build
+        working-directory: /tmp/ib
+        run: |
+          set -euo pipefail
+          PKGS="$(grep -Ev '^\s*(#|$)' "${GITHUB_WORKSPACE}/packages.txt" | tr '\n' ' ')"
+          echo "Selected PACKAGES: ${PKGS}"
+
+          make image \
+            PROFILE="${PROFILE}" \
+            PACKAGES="${PKGS}" \
+            FILES="/tmp/custom_files" \
+            EXTRA_IMAGE_NAME="renzic"
+
+          OUT_DIR="/tmp/ib/bin/targets/mediatek/filogic"
+          ls -lh "${OUT_DIR}"
+
+          SYSUPG_SRC="$(find "${OUT_DIR}" -maxdepth 1 -name "*${PROFILE}*squashfs-sysupgrade.bin" | head -n 1)"
+          FACTORY_SRC="$(find "${OUT_DIR}" -maxdepth 1 -name "*${PROFILE}*squashfs-factory.bin" | head -n 1 || true)"
+          MANIFEST_SRC="$(find "${OUT_DIR}" -maxdepth 1 -name "*${PROFILE}*.manifest" | head -n 1 || true)"
+
+          if [ -z "${SYSUPG_SRC}" ] || [ ! -f "${SYSUPG_SRC}" ]; then
+            echo "ERROR: sysupgrade.bin not found!" >&2
+            exit 1
+          fi
+
+          SIZE_BYTES="$(stat -c%s "${SYSUPG_SRC}")"
+          SIZE_MIB="$(awk -v b="${SIZE_BYTES}" 'BEGIN{printf "%.2f", b/1048576}')"
+          EST_OVERLAY_MIB="$(awk -v b="${SIZE_BYTES}" 'BEGIN{printf "%.1f", (108.5 - b/1048576) * 0.80}')"
+          echo "Built sysupgrade size: ${SIZE_MIB} MiB (${SIZE_BYTES} bytes), est usable overlay: ~${EST_OVERLAY_MIB} MiB"
+
+          if [ "${SIZE_BYTES}" -gt "${MAX_IMAGE_BYTES}" ]; then
+            echo "ERROR: Image size ${SIZE_MIB} MiB exceeds safety fuse ($((MAX_IMAGE_BYTES/1048576)) MiB)!" >&2
+            exit 1
+          fi
+
+          mkdir -p /tmp/release_assets
+          cp "${SYSUPG_SRC}" "/tmp/release_assets/openwrt-renzic-wr30u-sysupgrade.bin"
+          cp "${SYSUPG_SRC}" "/tmp/release_assets/openwrt-renzic-${{ steps.prep.outputs.build_date }}-wr30u-sysupgrade.bin"
+          if [ -n "${FACTORY_SRC}" ] && [ -f "${FACTORY_SRC}" ]; then
+            cp "${FACTORY_SRC}" "/tmp/release_assets/openwrt-renzic-wr30u-factory.bin"
+          fi
+          if [ -n "${MANIFEST_SRC}" ] && [ -f "${MANIFEST_SRC}" ]; then
+            cp "${MANIFEST_SRC}" "/tmp/release_assets/packages.manifest"
+          fi
+
+          (cd /tmp/release_assets && sha256sum *.bin > SHA256SUMS)
+          cat /tmp/release_assets/SHA256SUMS
+
+          SHA_BIN="$(grep ' openwrt-renzic-wr30u-sysupgrade.bin$' /tmp/release_assets/SHA256SUMS | awk '{print $1}')"
+          echo "size_mib=${SIZE_MIB}" >> "$GITHUB_OUTPUT"
+          echo "est_overlay_mib=${EST_OVERLAY_MIB}" >> "$GITHUB_OUTPUT"
+          echo "sha_bin=${SHA_BIN}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.prep.outputs.tag }}"
+          cat <<EOF > /tmp/release_notes.md
+          ## OpenWrt · Renzic Edition (${TAG})
+
+          - **Target Hardware**: Xiaomi Mi Router WR30U (512 MB RAM / hanwckf 112M U-Boot, non-ubootmod)
+          - **Upstream Branch**: Kwrt / OpenWrt \`${{ needs.check-upstream.outputs.dist_ver }}\`
+          - **Linux Kernel**: \`${{ needs.check-upstream.outputs.kernel_ver }}\`
+          - **Build Time**: \`${{ steps.prep.outputs.build_time }}\`
+          - **Sysupgrade Size**: \`${{ steps.build.outputs.size_mib }} MiB\` (est. usable \`/overlay\`: \`~${{ steps.build.outputs.est_overlay_mib }} MiB\`)
+          - **SHA256 (\`openwrt-renzic-wr30u-sysupgrade.bin\`)**: \`${{ steps.build.outputs.sha_bin }}\`
+          - **Fingerprint**: \`${{ needs.check-upstream.outputs.fingerprint }}\`
+
+          ### Router Upgrade Command
+          \`\`\`sh
+          renzic-upgrade check
+          renzic-upgrade run
+          \`\`\`
+          EOF
+
+          gh release create "${TAG}" /tmp/release_assets/* \
+            --title "OpenWrt · Renzic Edition ${TAG} (Linux ${{ needs.check-upstream.outputs.kernel_ver }})" \
+            --notes-file /tmp/release_notes.md
